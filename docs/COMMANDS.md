@@ -6,8 +6,9 @@ long account that the README carried until 2026-10-06, moved here as it was.
 
 ## The assistant: `dawnr` and `dawnr do`
 
-`dawnr` on its own opens an assistant in that folder, on the base model, with
-nothing to configure. It reads the files there (and in any folder you name with
+`dawnr` on its own opens an assistant in that folder, using the configured
+assistant model. Configure a provider first; Dawnr does not bundle weights.
+It reads the files there (and in any folder you name with
 `--root`): text, PDFs, Word files, spreadsheets (a sheet at a time, dates as
 dates), slides, OpenDocument files, EPUB books, saved web pages and saved
 emails. The folder you start it in is the only place it may change. A write or
@@ -192,24 +193,34 @@ times and 50 with the check; of its 214 right calls on complete requests,
 any chat request that offers `tools` (model `dawnr-tools`), so a program
 written for OpenAI's tool calling gets it by changing the address.
 
-## A larger writer behind the same checks
-
-The model that comes with dawnr is small, and most questions are refused
-because it cannot write a program the provers accept. The writing does not
-have to be done by that model. Whatever writes the program is never
-trusted; the tests, the independently written solution, the provers and the
-certificate are what decide, and those stay on your machine. So if you have
-a larger model behind any OpenAI-compatible address (your own server, or a
-hosted one), point dawnr at it:
+## Model providers
 
 ```bash
-export DAWNR_WRITER_URL=https://your-host/v1 DAWNR_WRITER_MODEL=its-name DAWNR_WRITER_KEY=...
+dawnr model connect
+# Or configure a provider non-interactively:
+dawnr model connect --provider bedrock --name work --region us-east-1 \
+  --model YOUR_BEDROCK_MODEL_ID
+# Set AWS_BEARER_TOKEN_BEDROCK through your shell or secret manager.
+dawnr model list
+dawnr model test work
 dawnr ask "..." --test "..."
 ```
 
-`ask`, `spec`, `prove` and `verify` then send what you ask to that address
-to be written, and say so each time; everything it returns goes through the
-same gate. Without those variables nothing leaves your machine.
+Profiles can be selected for `assistant`, `writer`, or `reference`; the default
+`dawnr model connect` selects the new profile for all three. `dawnr model use
+NAME --role ROLE` changes one role. Presets cover OpenAI, OpenRouter, Gemini,
+Amazon Bedrock API keys, Anthropic, Ollama and LM Studio. The gateway also
+supports custom OpenAI-compatible endpoints. `dawnr model models NAME` lists
+models where the upstream supports it; Bedrock's recommended runtime endpoint
+does not provide this operation, so use the model ID from the Bedrock console.
+
+Every model response remains untrusted: tests and proof checks run locally.
+`dawnr model test NAME` probes chat, tool calling, and JSON Schema output with
+three small provider requests; `--quick` checks chat only. Unsupported
+capabilities are reported as "not confirmed" and make the full test fail.
+Streaming, image messages, and provider-specific controls without an explicit
+translation are rejected. Remote endpoints must use HTTPS. Read
+[PRIVACY.md](../PRIVACY.md) to see what a hosted provider receives.
 
 ## As a checker for the assistant you already use: `mcp`
 
@@ -231,8 +242,8 @@ trusted exactly as far as dawnr's own: not at all.
 
 ## The page and the API: `ui` and `serve api`
 
-If you would rather not use a terminal, `dawnr ui` starts the models and
-opens a page in your browser (`dawnr serve api` does the same and prints the
+If you would rather not use a terminal, `dawnr ui` starts Dawnr's local gateway
+and opens a page in your browser (`dawnr serve api` does the same and prints the
 link instead of opening it). The page has everything above (ask, check a
 function you have, prove a specification, answer from your files, numbers,
 replay a certificate), and the same address is an HTTP API for programs:
@@ -246,11 +257,11 @@ as that kind of question and the reply is the gate's own.
 
 ## Time, provers and the sandbox
 
-A question takes one to two minutes on an ordinary CPU (the two commands above
-took 130 and 92 seconds on a desktop's), and 11 to 27 seconds
-on that laptop's card (19 for a first question that also starts the models, 27
-for a refusal, which tries every answer). `dawnr doctor`
-shows what is installed. dawnr runs code the models write only inside a sandbox
+A question took one to two minutes on an ordinary CPU (the two commands above
+took 130 and 92 seconds on a desktop's), and 11 to 27 seconds on that laptop's
+card in the historical bundled-model setup. These timings do not predict a
+local or hosted provider's latency. `dawnr doctor` shows what is installed and
+which provider profiles are configured. dawnr runs code the models write only inside a sandbox
 (bubblewrap on Linux, Apple's Seatbelt on macOS). On Ubuntu 23.10 and newer,
 which restrict the sandbox by default, run once: `sudo bash t/apparmor-bwrap.sh`.
 The installer sets up Dafny; adding the other six

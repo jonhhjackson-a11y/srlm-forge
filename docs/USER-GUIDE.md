@@ -1,13 +1,14 @@
 # Using Dawnr
 
 Use Dawnr from your terminal to understand a repository, work on code, or
-generate functions with tests and proof checks. The models run locally.
+generate functions with tests and proof checks. Dawnr does not bundle a model;
+connect a local or hosted provider with the guided setup.
 
 ## Install
 
 You need Git, Python 3.10 or newer, and Linux, macOS, or Windows through WSL2.
-The first installation downloads several gigabytes of models and tools;
-running the installer again reuses completed downloads.
+The installer adds Dawnr's tools but does not download model weights or an
+inference runtime.
 
 ```bash
 git clone https://github.com/trestoncuzzort/dawnr
@@ -28,25 +29,76 @@ rerun it. A typical command is:
 sudo apt install libgomp1 unzip bubblewrap
 ```
 
-Models normally live in `~/.local/share/dawnr`. Choose another disk with
-`./install.sh --home "/path/to/model storage"`; the installed command remembers
-that location. `./install.sh --build cpu` selects CPU inference. Read all
-installer options with `./install.sh --help`.
+Start the guided setup:
+
+```bash
+dawnr model connect
+```
+
+Choose a provider preset, give the profile a name, and enter the model ID
+accepted by that provider. Presets cover OpenAI, OpenRouter, Gemini, Amazon
+Bedrock API keys, Anthropic, Ollama, and LM Studio. For a custom service, choose
+`custom` and provide an OpenAI-compatible base URL. A local Ollama endpoint is
+typically `http://127.0.0.1:11434/v1`; local HTTP is allowed only on loopback.
+
+Non-interactive example for Bedrock:
+
+```bash
+dawnr model connect --provider bedrock --name work --region us-east-1 \
+  --model YOUR_BEDROCK_MODEL_ID
+# Set AWS_BEARER_TOKEN_BEDROCK through your shell or secret manager.
+dawnr model test work
+```
+
+For providers that support model discovery, run `dawnr model models NAME`.
+Bedrock's recommended `bedrock-runtime` Chat Completions endpoint does not
+implement model listing, so enter its model ID directly. Remote endpoints must
+use HTTPS.
+
+Provider protocols and authentication are documented by the
+[Bedrock API keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-use.html),
+[Bedrock Chat Completions API](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
+[Bedrock structured outputs](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html),
+[Gemini OpenAI compatibility](https://aistudio.google.com/docs/openai),
+[Ollama OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility), and
+[Anthropic structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).
+
+The wizard selects the new profile for assistant, writer, and reference. Keys
+are read from the named environment variable at request time and are never
+stored in Dawnr's configuration. Use `dawnr model use NAME --role ROLE` to
+assign a different profile to one role. Profiles are stored in
+`~/.local/share/dawnr/providers.json`; use `./install.sh --home "/path"` to
+choose another Dawnr data directory.
+
+The gateway keeps Dawnr callers on a local OpenAI-compatible chat-completions
+interface. The OpenAI-compatible adapter supports providers with compatible
+chat, tool-call, and JSON Schema behavior; the native Anthropic adapter maps
+text, tools, and JSON Schema output to the Messages API. Streaming, image
+messages, and unsupported provider-specific controls are rejected rather than
+silently dropped. Run `dawnr model test NAME` to probe chat, tool calling, and
+JSON Schema output. This sends three small requests and may incur provider
+charges; `--quick` tests chat only. Support varies by model and endpoint. A
+capability is reported as supported only when its probe returns the expected
+shape.
+
+The local model server must be running separately; Dawnr does not install or
+manage it. Read all installer options with `./install.sh --help`.
 
 The installer includes Dafny where supported. Additional provers are available
 through the [proof-engine setup guide](../t/README.md).
 
 ## Try a repository task
 
-Open a terminal in the project you want to work on:
+Open a terminal in the project you want to work on after configuring a provider:
 
 ```bash
 cd /path/to/your/project
 dawnr do "Explain this project's structure and where its tests live" --read-only
 ```
 
-The model starts automatically. Its first load can take a few minutes. You do
-not need to start a separate server or select a model.
+The Dawnr gateway starts automatically when needed. A configured local model
+service must already be running; hosted models are called through their provider
+API. `dawnr model test NAME` checks chat and required task capabilities.
 
 Run `dawnr` for an interactive session, or use `dawnr do "TASK"` for one task
 that returns to your shell. For example:
@@ -93,10 +145,6 @@ and runs available provers. It may take several minutes and may return a
 reason it could not establish an answer. `check` replays the saved evidence
 without generating another answer. Results name the checks that actually ran.
 
-On Linux CPU installations with limited available memory, Dawnr automatically
-loads the two models in sequence with smaller buffers. Switching from a
-repository task may reload the base model with a smaller context window.
-
 A proof covers the program's stated specification and assumptions. Read those
 alongside the examples to decide whether they describe the behavior you need.
 
@@ -105,18 +153,17 @@ already wrote, use `dawnr help prove`.
 
 ## Get help and recover
 
-`dawnr --help` and `dawnr help COMMAND` work without starting models. From a
+`dawnr --help` and `dawnr help COMMAND` work without starting the gateway. From a
 fresh source checkout, `./bin/dawnr --help` works before installation too.
 
 | What happened | Next step |
 |---|---|
 | `dawnr: command not found` | Run the full command path printed by the installer, or add `~/.local/bin` to `PATH`. |
-| Setup is incomplete or a model is missing | Run `./install.sh` from the checkout again, then `dawnr doctor`. For a custom model directory, repeat the same `--home` option. |
-| A download stopped | Rerun the same install command. Partial downloads resume and completed files are checked before reuse. |
-| A model takes too long to load | Read the log path printed by the command. Run `dawnr doctor` to check the server and model files. |
-| GPU startup fails | Run `DAWNR_GPU_LAYERS=0 dawnr do "Explain this project" --read-only` to try CPU inference. |
+| No model is configured | Run `dawnr model connect` for guided setup, or use `dawnr model add NAME --url URL --model ID` for a custom profile. |
+| Provider authentication or connection fails | Check the endpoint, the API-key environment variable, and the provider's logs or status page; use `dawnr model test NAME`. |
+| A local model does not answer | Start the local model server separately and confirm its OpenAI-compatible `/v1/chat/completions` endpoint is reachable. |
 | The sandbox cannot run | Follow the diagnostic from `dawnr doctor`. Commands that need sandboxing stop until it works. |
-| You want to unload the models | Run `dawnr serve stop`. The next task starts them again. |
+| You want to stop Dawnr's gateway | Run `dawnr serve stop`. The next task starts it again. |
 
 ## More workflows
 
@@ -125,7 +172,8 @@ fresh source checkout, `./bin/dawnr --help` works before installation too.
 - `dawnr ui` opens the local browser interface.
 - `dawnr mcp` exposes the checks to an MCP client.
 
-The assistant starts offline. `--online` enables its web tools for a session.
+The assistant's web tools are off unless `--online` is set. A hosted model
+provider still receives model requests whenever one is selected.
 See [privacy](../PRIVACY.md), the [command reference](COMMANDS.md), and the
 [assistant's tool boundaries](../DAWNR-AGENT.md) for details.
 

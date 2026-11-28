@@ -1,7 +1,6 @@
 # Privacy
 
 dawnr runs on your machine. This page says what it keeps, where, what leaves the machine, and how to erase it.
-It was written on 2026-10-06 from the code as it is; the repository's history dates every change to it.
 
 ## What dawnr is
 
@@ -10,23 +9,29 @@ the project's that it talks to, and no telemetry: dawnr reports nothing about it
 
 ## What leaves this machine
 
-Nothing, by default. The three exceptions are each something you choose:
+No model is configured by default. Once you connect and select a provider, its model receives the prompts and other
+request content Dawnr sends for that task. The local gateway does not log requests. Other outbound traffic is
+limited to things you choose:
 
-- **`install.sh`** downloads llama.cpp, the model files, Dafny and the PDF reader from their publishers, each checked
-  against a published SHA-256 ([NOTICE](NOTICE)). Those publishers see the download request, as with any download.
+- **`install.sh`** downloads Dafny and the PDF reader from their publishers, checked against published digests
+  ([NOTICE](NOTICE)). Those publishers see the download request, as with any download. It does not download model
+  weights or an inference runtime.
+- **A configured model provider** (`dawnr model connect`, `dawnr model add`, and `dawnr model use`): model requests
+  go to the endpoint in the selected profile. With a local loopback endpoint they stay on this machine; with a hosted
+  endpoint, that service receives the prompt and may retain or process it under its own terms. Dawnr checks returned
+  answers locally. Profiles store the API-key environment-variable name, not the key; Dawnr reads the key from that
+  variable at request time and never saves it.
 - **`--online`** (the assistant) lets the model fetch pages you ask about; that request goes to that site. The network
   is off by default ([docs/USER-GUIDE.md](docs/USER-GUIDE.md), "The network: off by default").
-- **A hosted writer** (`dawnr serve api` with `DAWNR_WRITER_MODEL` set): what you ask for a function is sent to that
-  service and what comes back is checked here. The page says so in its header whenever it applies. Without that
-  setting, nothing is sent.
 
 ## What it keeps on this machine
 
 | what | where | why | erased by |
 |---|---|---|---|
-| the model files, llama.cpp, the provers, the PDF reader, the install settings | the data folder `DAWNR_HOME` (default `~/.local/share/dawnr`): `models/`, `llama.cpp/`, `provers/`, `downloads/`, `pylib/`, `env`, and the `llama.cpp.tmp/`, `cudart.tmp/` and `pylib.tmp/` an install that stopped part way leaves | to run | `dawnr forget --all`, or deleting the folder |
+| provider profile names, adapters, endpoints, model identifiers, context sizes, and API-key environment-variable names | `DAWNR_HOME/providers.json` (default `~/.local/share/dawnr/providers.json`), mode 0600 | to route requests to the model you selected; API keys and model files are not stored here | `dawnr forget --all`, `dawnr model remove NAME`, or deleting the file |
+| Dafny, the PDF reader, and install settings | the data folder `DAWNR_HOME` (default `~/.local/share/dawnr`): `provers/`, `pylib/`, `downloads/`, `env`, and temporary download folders | to run | `dawnr forget --all`, or deleting the folder |
 | the `dawnr` command: the paths of this checkout and of `DAWNR_HOME`, nothing else | `~/.local/bin/dawnr` (install.sh's `BIN_DIR`) | so that `dawnr` runs from any folder, and says to run install.sh again after `forget --all` | deleting the file |
-| the model servers' logs and process ids, the API token, the file that opens the page in your browser | `DAWNR_HOME/run` | to run, and so that only your browser can open the page | `dawnr forget` |
+| the model gateway's log and process id, the page API token, and the file that opens the page in your browser | `DAWNR_HOME/run` | to run, and so that only your browser can open the page | `dawnr forget` |
 | the assistant's journal: every change it made to a file, and the bytes it replaced; its plan log (`plans.jsonl`): for each plan, the tool and arguments of every call, except that a text longer than 200 characters (a file's contents, an edit's texts) is kept only as its length and SHA-256, and only the newest 200 plans are kept, the oldest being dropped as each new one is added; and an empty `.lock` file, which two sessions sharing the folder use to take turns writing | the state folder: `~/.local/state/dawnr-agent` on Linux, `~/Library/Application Support/dawnr-agent` on macOS, `%LOCALAPPDATA%\dawnr-agent` on Windows, or the folder given with `--state` | so that each change can be undone, and a run that went wrong can be followed afterwards ([DAWNR-AGENT.md](DAWNR-AGENT.md)) | `dawnr forget`; a folder given with `--state` while it holds nothing else (see Erasing) |
 | the folders given with `--state` | `DAWNR_HOME/state-folders`, one path a line, written when the assistant starts with `--state` and `DAWNR_HOME` is set, as the `dawnr` command sets it | so that `dawnr forget` can find a folder it does not know by name | `dawnr forget` |
 | the page's and the API's jobs: the text and files you gave, what the model wrote, the certificate | `DAWNR_HOME/jobs`; the newest 200 finished jobs are kept and the oldest erased first; `DELETE /v1/jobs/ID` erases one now | so that the page can show the result and you can replay it | `dawnr forget`, or `DELETE` |
@@ -51,13 +56,11 @@ in `memory/` (`DAWNR_DATA_DIR` moves it; `locallm/dawnr_memory/store.py`). `dawn
 
 | component | licence | from | network |
 |---|---|---|---|
-| llama.cpp's server (`llama-server`) | MIT | its publisher's release, by SHA-256 | listens on 127.0.0.1 only; fetches nothing |
-| the model files (dawnr v5 and the base) | Apache-2.0 (see `release/`) | their publishers, by SHA-256 | none |
 | the PDF reader (pypdfium2 over PDFium) | BSD-3-Clause or Apache-2.0; PDFium BSD-3-Clause | its publisher, by SHA-256 | none |
 | Dafny | MIT | its publisher, by SHA-256 | none when run by dawnr |
 | the other provers (Verus, Lean, Rocq, Frama-C, GNATprove, F*) | each its own | installed by you, if at all | none when run by dawnr |
 | bubblewrap (the sandbox) | LGPL-2.0 | your distribution | none; it is what keeps commands off the network |
-| Python and its standard library | PSF | your distribution | nothing beyond the three exceptions above |
+| Python and its standard library | PSF | your distribution | nothing beyond the chosen provider and `--online` requests above |
 
 dawnr has no analytics, crash reporter, update checker or other software that calls home, and adds none of its own.
 
@@ -79,9 +82,10 @@ assistant writes into a state folder: `journal.jsonl` and `backups/` (the journa
 the other's lines), and `doc/`, `sh/` and `sh-hidden/` (the document reader's and the sandbox's scratch). Any other is
 named and left whole,
 as `kept PATH: it does not look like a dawnr state folder`: a folder you also keep your own files in keeps the
-journal too, so erase those names in it yourself. `dawnr forget --all` also erases the models and everything
-`install.sh` fetched, with what an install that stopped part way left; run `install.sh` again to use dawnr after
-that. Neither erases the `dawnr` command, the copies a killed check leaves, or the window's records; each is
+journal too, so erase those names in it yourself. `dawnr forget --all` also erases provider profiles and everything
+`install.sh` fetched, with what an install that stopped part way left; it does not erase model files or provider
+accounts, which Dawnr does not manage. Run `install.sh` again to use Dawnr after `--all`. Neither erases the
+`dawnr` command, the copies a killed check leaves, or the window's records; each is
 listed above with what erases it. The project holds
 nothing about you that could be erased on request: there is no account or record on the project's side. If you
 believe otherwise, write through the route in [SECURITY.md](SECURITY.md).

@@ -3,17 +3,20 @@ word, or say the files do not hold the answer (2026-10-02).
 
     python3 locallm/cite_docs.py --host 127.0.0.1:8712 "QUESTION" FILE [FILE ...]
 
-The files are split into passages of a few sentences, the five that best match the question are picked with BM25
-(locallm/dawnr_retrieval/bm25.py), and the base model answers under a grammar built for them
-(locallm/rag_cite.py, GopherCite's constrained quoting, arXiv:2203.11147): each claim names one passage and quotes
-one of that passage's sentences exactly, or the reply is the refusal sentence. Measured on HotpotQA with the base
-at 4 bits on a CPU (locallm/PREDICT-2026-10-01-retrieval-on-the-base.md, outcome 2026-10-02): it refused 286 of 300
-questions whose answer was not in its documents and answered 78% of those where it was, at least 79% right. The
-quotes are what the person checks; nothing here judges them further (a model judge of support added nothing).
+The files are split into passages of a few sentences and the five that best match the question are picked with BM25
+(locallm/dawnr_retrieval/bm25.py). The provider gets a JSON Schema whose source choices are the exact sentences in
+those passages. The response is checked against those choices before it is rendered, so a displayed quote is always
+verbatim; the person decides whether it supports the claim.
+
+The earlier llama.cpp implementation used a GBNF grammar and was measured on HotpotQA with the base at 4 bits on a
+CPU (locallm/PREDICT-2026-10-01-retrieval-on-the-base.md, outcome 2026-10-02): it refused 286 of 300 questions
+whose answer was not in its documents and answered 78% of those where it was, at least 79% right. Those measurements
+are historical and do not establish the quality of the current provider-based JSON Schema path.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import unicodedata
@@ -22,6 +25,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from locallm import doc_read, rag_cite, rag_rgb  # noqa: E402
 from locallm.dawnr_retrieval.bm25 import BM25Index, tokenize_any  # noqa: E402
+
+CITE_SYSTEM = ("Answer using only the supplied documents. For each claim, choose the exact `source` value from the "
+               "allowed choices in the JSON Schema; it names a document and gives one of its sentences. If no document "
+               "contains the answer, refuse with no claims. Return only the requested JSON.")
+CITE_SCHEMA_NAME = "dawnr_cited_claims"
 
 # Where a sentence ends: a profile of Unicode's default rules (UAX #29, section 5.1; research receipt 6d3963f1027c).
 #  - After . ! ? and following whitespace, when the next character can open a sentence: for ASCII a capital, a digit
@@ -114,9 +122,65 @@ def pick(ps: list[dict], question: str, k: int = 5) -> list[dict]:
 
 
 def ask(host: str, question: str, docs: list[dict], post=rag_rgb._post) -> str:
-    body = {"messages": rag_cite.messages(question, docs), "temperature": 0, "max_tokens": 400,
-            "grammar": rag_cite.grammar(docs)}
-    return post(f"http://{host}/v1/chat/completions", body)["choices"][0]["message"]["content"] or ""
+    sources = {
+        f"Document {n}: {sentence}": (n, sentence)
+        for n, document in enumerate(docs, 1)
+        for sentence in document["sentences"]
+    }
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": CITE_SCHEMA_NAME,
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "refused": {"type": "boolean"},
+                    "claims": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "claim": {"type": "string"},
+                                "source": {"type": "string", "enum": list(sources)},
+                            },
+                            "required": ["claim", "source"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["refused", "claims"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    messages = rag_cite.messages(question, docs)
+    messages[0] = {"role": "system", "content": CITE_SYSTEM}
+    body = {"messages": messages, "temperature": 0, "max_tokens": 400, "response_format": response_format}
+    reply = post(f"http://{host}/v1/chat/completions", body)["choices"][0]["message"]["content"] or ""
+    try:
+        result = json.loads(reply)
+    except (TypeError, ValueError):
+        return ""
+    if (not isinstance(result, dict) or set(result) != {"refused", "claims"}
+            or not isinstance(result["refused"], bool) or not isinstance(result["claims"], list)):
+        return ""
+    if result["refused"]:
+        return rag_cite.REJECT if not result["claims"] else ""
+    if not result["claims"] or len(result["claims"]) > 2:
+        return ""
+    parts = []
+    for item in result["claims"]:
+        if not isinstance(item, dict) or set(item) != {"claim", "source"}:
+            return ""
+        claim, source = item["claim"], item["source"]
+        if (not isinstance(claim, str) or not claim.strip()
+                or not re.fullmatch(r"[^<>%\n]{1,160}", claim.strip())
+                or not isinstance(source, str) or source not in sources):
+            return ""
+        n, quote = sources[source]
+        parts.append(f"%<{claim.strip()}>%(Document {n})%[{quote}]%")
+    return " ".join(parts)
 
 
 def render(reply: str, docs: list[dict]) -> str:
@@ -132,7 +196,7 @@ def render(reply: str, docs: list[dict]) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--host", required=True, help="host:port of a llama-server holding the base model")
+    ap.add_argument("--host", required=True, help="host:port of an OpenAI-compatible chat-completions endpoint")
     ap.add_argument("question")
     ap.add_argument("files", nargs="+", type=Path)
     a = ap.parse_args(argv)

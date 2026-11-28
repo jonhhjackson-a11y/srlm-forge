@@ -16,7 +16,8 @@
 #   dawnr doctor          what is installed and what each part found
 #   dawnr version         the release this checkout is (the VERSION file)
 #   dawnr forget          erase what dawnr kept about your work here: the journal, the jobs, the run folder (PRIVACY.md) [--all]
-#   dawnr serve start     keep the two model servers running between questions (faster); serve stop / serve status
+#   dawnr model           add, select, test, or remove a model provider
+#   dawnr serve start     keep the local model gateway ready; serve stop / serve status
 #   dawnr ui              all of the above as a page, opened in your browser (this machine only; no terminal needed after this)
 #   dawnr serve api       the same page and a local HTTP API, without opening a browser
 #   dawnr mcp             the checks as tools for the assistant you already use (Model Context Protocol, stdio)
@@ -43,7 +44,7 @@ show_help() {
   case ${1:-} in
     ""|help|-h|--help)
       cat <<'HELP'
-dawnr — coding help and checked programs, running locally
+dawnr — coding help and checked programs, using a model provider you choose
 
 Usage: dawnr [command] [options]
 
@@ -51,6 +52,7 @@ Start in your project folder:
   dawnr                              Open the repository assistant
   dawnr do "Explain this project" --read-only
                                      Run one task without changing files
+  dawnr model connect               Guided setup for a local or hosted model
   dawnr doctor                       Check the local installation
   dawnr version                      Print the release version
 
@@ -65,7 +67,8 @@ More commands:
   spec, cite, extract, calc, tools, ui, mcp, serve, forget
 
 Run dawnr help COMMAND for examples and options.
-First installation: run ./install.sh from the Dawnr checkout.
+First installation: run ./install.sh from the Dawnr checkout, then configure a model with
+"dawnr model connect". Dawnr no longer downloads model weights.
 Guide: https://github.com/trestoncuzzort/dawnr/blob/main/docs/USER-GUIDE.md
 HELP
       ;;
@@ -84,7 +87,7 @@ Work in the current project folder. With no task, open an interactive session.
   --yes        Apply proposed changes without asking
 
 Changes normally appear as a plan for review. Use /undo in an interactive
-session to restore the last recorded change. Models start automatically.
+session to restore the last recorded change. The configured model gateway starts automatically.
 HELP
       ;;
     ask)
@@ -102,8 +105,28 @@ Give examples to make the intended behavior clear. In an interactive terminal,
 omitting --test lets you review proposed examples first. Checks may take minutes.
 HELP
       ;;
-    doctor) printf '%s\n' 'Usage: dawnr doctor' 'Check models, the model server, sandbox, and available proof tools.' ;;
-    serve) printf '%s\n' 'Usage: dawnr serve start|stop|status|api' 'Keep models ready, unload them, check their status, or start the local HTTP API.' ;;
+    doctor) printf '%s\n' 'Usage: dawnr doctor' 'Check the configured model provider, sandbox, and available proof tools.' ;;
+    model) cat <<'HELP'
+Usage: dawnr model COMMAND [options]
+
+Connect or manage a provider:
+  dawnr model connect
+  dawnr model connect --provider bedrock --name work --region us-east-1 --model MODEL_ID
+  dawnr model connect --provider custom --name work --url URL --model MODEL_ID --api-key-env KEY_NAME
+  dawnr model add NAME --url URL --model MODEL_ID [--adapter openai-compatible|anthropic]
+  dawnr model list
+  dawnr model models NAME                 List models when the provider supports discovery
+  dawnr model use NAME [--role assistant|writer|reference|all]
+  dawnr model test NAME [--quick]         Test chat, tools, and JSON Schema output
+  dawnr model remove NAME
+  dawnr model adapters
+
+Presets: OpenAI, OpenRouter, Gemini, Bedrock API keys, Anthropic, Ollama,
+LM Studio, and custom OpenAI-compatible endpoints. API keys stay in the
+environment or secret manager, not in Dawnr's configuration.
+HELP
+      ;;
+    serve) printf '%s\n' 'Usage: dawnr serve start|stop|status|api' 'Keep the local provider gateway ready, stop it, check it, or start the local HTTP API.' ;;
     prove) printf '%s\n' 'Usage: dawnr prove SPEC.t [--test "assert f(x) == y" ...] [--save-python FILE] [--certificate FILE]' 'Implement the supplied specification and check the result.' ;;
     spec) printf '%s\n' 'Usage: dawnr spec "QUESTION" --test "assert f(x) == y" [--save SPEC.t]' 'Propose specifications for you to review before implementation.' ;;
     verify) printf '%s\n' 'Usage: dawnr verify FILE.py [--fn NAME] [--test "assert f(x) == y" ...]' 'Check an existing Python function against a generated specification.' ;;
@@ -114,7 +137,7 @@ HELP
     tools) printf '%s\n' 'Usage: dawnr tools TOOLS.json "REQUEST" [--json OUT.json]' 'Use tools that you supply in a tool-definition file.' ;;
     ui) printf '%s\n' 'Usage: dawnr ui' 'Open the local browser interface.' ;;
     mcp) printf '%s\n' 'Usage: dawnr mcp' 'Expose Dawnr checks to an MCP client over standard input and output.' ;;
-    forget) printf '%s\n' 'Usage: dawnr forget [--all]' 'Erase saved journals, jobs, and run files. --all also removes downloaded models and tools.' ;;
+    forget) printf '%s\n' 'Usage: dawnr forget [--all]' 'Erase saved journals, jobs, and run files. --all also removes provider settings and installed tools.' ;;
     *) printf 'dawnr: unknown command: %s\nTry: dawnr --help\n' "$1" >&2; return 2 ;;
   esac
 }
@@ -125,7 +148,7 @@ case ${1:-} in
   version|--version) v=$(cat "$(dirname "$(readlink -f "$0")")/../VERSION" 2>/dev/null) || v=unknown
     printf 'dawnr %s\n' "$v"; exit 0;;
   "") if ! [ -t 0 ]; then show_help; exit 0; fi;;
-  assistant|do|ask|prove|spec|verify|check|cite|extract|calc|tools|doctor|serve|ui|mcp|forget|--read-only|--root|--online|--yes) ;;
+  assistant|do|ask|prove|spec|verify|check|cite|extract|calc|tools|model|doctor|serve|ui|mcp|forget|--read-only|--root|--online|--yes) ;;
   *) printf 'dawnr: unknown command: %s\nTry: dawnr --help\n' "$1" >&2; exit 2;;
 esac
 for arg in "$@"; do
@@ -137,128 +160,46 @@ done
 ENVF=${DAWNR_HOME:-$HOME/.local/share/dawnr}/env
 [ -f "$ENVF" ] || { printf '%s\n' 'dawnr: setup is not complete.' 'From your Dawnr checkout, run: ./install.sh' 'Then check the installation: dawnr doctor' >&2; exit 1; }
 set -a; . "$ENVF"; set +a
-CORES=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-THREADS=${DAWNR_THREADS:-$(( CORES > 2 ? CORES / 2 : 1 ))}
-# Writing a token reads every weight once, so it is bound by memory, not by cores: on a 12-core desktop the 4B wrote
-# 17.2, 17.4, 16.6 and 15.9 tokens a second on 3, 6, 8 and 12 threads, while reading a prompt went from 148 to 234 a
-# second from 6 threads to 12 (llama-bench, 2026-10-05). So: few threads to write, all the cores to read.
-GEN_THREADS=${DAWNR_GEN_THREADS:-$(( THREADS > 6 ? 6 : THREADS ))}
-SP=${DAWNR_STUDENT_PORT:-8711}; BP=${DAWNR_BASE_PORT:-8712}
-# the base model's window: the assistant's tools, the files it reads and its plans share it (4,096 held three steps)
-BASE_CTX=${DAWNR_BASE_CTX:-16384}
+BP=${DAWNR_MODEL_PORT:-8712}
 RUN=$DAWNR_HOME/run; mkdir -p "$RUN"
 
-healthy() { curl -s -m 2 "http://127.0.0.1:$1/health" 2>/dev/null | grep -q '"ok"'; }
+healthy() { curl -s -m 2 "http://127.0.0.1:$1/health" 2>/dev/null | grep -q '"service":"dawnr-model-gateway"'; }
 
-# A writer other than the installed model (optional). The program may be written by any model behind an
-# OpenAI-compatible address, a larger one on a machine of yours or a hosted one; the tests, the independently written
-# Python, the provers and the certificate stay on this machine, and nothing the writer returns is relied on unchecked.
-#   DAWNR_WRITER_URL=https://host/v1  DAWNR_WRITER_MODEL=name  [DAWNR_WRITER_KEY=key]
-WRITER=(); STUDENT_AT=127.0.0.1:$SP
-if [ -n "${DAWNR_WRITER_URL:-}" ]; then
-  [ -n "${DAWNR_WRITER_MODEL:-}" ] || { echo "dawnr: DAWNR_WRITER_URL needs DAWNR_WRITER_MODEL, the model's name at that address" >&2; exit 2; }
-  export T_API_KEY=${DAWNR_WRITER_KEY:-${T_API_KEY:-}}
-  export DAWNR_WRITER="$DAWNR_WRITER_MODEL at ${DAWNR_WRITER_URL#*://}"
-  WRITER=(--student-name "$DAWNR_WRITER_MODEL" --reference --max-new 3072); STUDENT_AT=$DAWNR_WRITER_URL
-fi
-sent_away() {  # said every time: with a writer elsewhere, what is asked leaves this machine
-  [ -z "${DAWNR_WRITER_URL:-}" ] || echo "dawnr: this is sent to $DAWNR_WRITER to be written; what comes back is checked here, and none of it is trusted unchecked." >&2
-}
-
-# --cache-ram 256: llama-server keeps up to 8 GiB of old prompts in RAM by default, a speed feature for switching
-# between prompts (github.com/ggml-org/llama.cpp/pull/16391); dawnr repeats one prompt, which the slot reuses anyway,
-# and the default pushed the student's server to 10.8 GB (measured 2026-10-02)
-start_both() {  # avoid overlapping temporary allocations on GPU and smaller CPU machines
-  prepare_pair
-  start_one student "$STUDENT_GGUF" "$SP"
-  if on_card || [ "${CPU_LOW_MEMORY:-0}" = 1 ]; then
-    for _ in $(seq 1 "${DAWNR_START_SECONDS:-600}"); do
-      healthy "$SP" && break
-      if [ -f "$RUN/student.pid" ] && ! kill -0 "$(cat "$RUN/student.pid")" 2>/dev/null; then
-        echo "dawnr: the dawnr model stopped while loading; see $RUN/student.log" >&2
-        return 1
-      fi
-      sleep 1
-    done
-    healthy "$SP" || { echo "dawnr: the dawnr model did not load; see $RUN/student.log" >&2; return 1; }
-  fi
-  start_one base "$BASE_GGUF" "$BP"                                # beside the student, the base keeps the small window
-}
-
-on_card() { [ "${DAWNR_BUILD:-cpu}" != cpu ] && [ "${DAWNR_GPU_LAYERS:-}" != 0 ]; }
-stop_one() {  # name port
-  if [ -f "$RUN/$1.pid" ]; then kill "$(cat "$RUN/$1.pid")" 2>/dev/null || true; fi
-  rm -f "$RUN/$1.pid" "$RUN/$1.ctx"
-  for _ in $(seq 1 20); do healthy "$2" || break; sleep 0.5; done
-}
-
-prepare_pair() {
-  [ "${PAIR_PREPARED:-0}" = 0 ] || return 0
-  PAIR_PREPARED=1; CPU_LOW_MEMORY=0
-  if ! on_card && [ "$("$DAWNR_PYTHON" "$DAWNR_REPO/locallm/model_memory.py" "$STUDENT_GGUF" "$BASE_GGUF")" = low ]; then
-    CPU_LOW_MEMORY=1
-    # Respect a deliberate server setting, including an explicit request to repack.
-    export LLAMA_ARG_REPACK=${LLAMA_ARG_REPACK:-0}
-    echo 'Loading the local models with reduced memory use.' >&2
-  fi
-  # A solo assistant may still hold the large window and its draft model.
-  if { on_card || [ "$CPU_LOW_MEMORY" = 1 ]; } && ! healthy "$SP" && healthy "$BP" \
-      && [ "$(cat "$RUN/base.ctx" 2>/dev/null || echo 4096)" -gt 4096 ]; then
-    echo 'Reloading the base model with its smaller window to run both models.' >&2
-    stop_one base "$BP"
+STUDENT_AT=127.0.0.1:$BP
+WRITER=()
+gateway_cli() { (cd "$DAWNR_REPO/locallm" && "$DAWNR_PYTHON" model_gateway.py "$@"); }
+sent_away() {
+  if gateway_cli is-remote --role assistant >/dev/null 2>&1 || gateway_cli is-remote --role writer >/dev/null 2>&1 \
+      || gateway_cli is-remote --role reference >/dev/null 2>&1; then
+    echo 'dawnr: prompts are sent to the configured remote model provider; answers are checked here and are not trusted unchecked.' >&2
   fi
 }
 
-start_one() {  # name gguf port [context] [seconds idle before the model is unloaded]
-  healthy "$3" && return 0
-  [ -s "$2" ] || { echo "dawnr: the $1 model is missing ($2); run install.sh" >&2; exit 1; }
-  # The base model drafts with its own prediction layer where the installer added it to the file
-  # (locallm/gguf_layer.py): the layer guesses the next tokens and the model checks them in one pass, so what is
-  # written is the model's own and comes sooner. Measured 2026-10-05 on the assistant's tasks, the same tasks done:
-  # 16.8 to 29.4 tokens a second on a 12-core CPU, 55 to 72 on a laptop's 8 GB card. On a card it takes 0.35 GB
-  # more. On a GPU or a smaller CPU machine it is used only for the base's larger solo window. CPU weight
-  # repacking is also disabled automatically where memory is tight. DAWNR_DRAFT=0 turns the draft off.
-  local draft=()
-  if [ "$1" = base ] && [ "${DAWNR_DRAFT:-1}" != 0 ] && [ "${BASE_DRAFT:-}" = mtp ] \
-      && { { ! on_card && [ "${CPU_LOW_MEMORY:-0}" != 1 ]; } || [ "${4:-4096}" -gt 4096 ]; }; then
-    # draft-mtp,ngram-mod: the prediction layer's draft, and runs the model has already written (file content it
-    # quotes back) drafted from the text itself. Six CPU cores, the same eight tasks: 11.3 tokens/s with no draft,
-    # 12.0 at n-max 3, 15.8 at 5, 17.7 at 6, 16.1 at 8, and 21.2 at 6 with the n-gram draft (PREDICT S2, S2b, S2c)
-    draft=(--spec-type draft-mtp,ngram-mod --spec-draft-n-max 6 --spec-draft-p-min 0.6)
-  fi
-  # DAWNR_GPU_LAYERS: how many layers llama.cpp puts on the GPU (unset: its own choice; 0: CPU only). CPU only means
-  # the card is not used at all: without --device none a GPU build still runs prompt batches through the card
-  # (--op-offload, on by default), and on a card whose PCIe link had fallen to generation 1 that read 6 tokens a
-  # second against 115 on six CPU cores (2026-10-06, this desktop)
-  local nocard=(); [ "${DAWNR_GPU_LAYERS:-}" = 0 ] && nocard=(--device none)
-  LD_LIBRARY_PATH="$(dirname "$LLAMA_SERVER"):${LD_LIBRARY_PATH:-}" \
-  nohup "$LLAMA_SERVER" --model "$2" --host 127.0.0.1 --port "$3" --threads "$GEN_THREADS" --threads-batch "$THREADS" \
-    ${DAWNR_GPU_LAYERS:+--n-gpu-layers "$DAWNR_GPU_LAYERS"} ${nocard[@]+"${nocard[@]}"} ${draft[@]+"${draft[@]}"} ${5:+--sleep-idle-seconds "$5"} \
-    --ctx-size "${4:-4096}" --parallel 1 --reasoning off --cache-ram 256 --slot-save-path "$RUN" --no-webui > "$RUN/$1.log" 2>&1 < /dev/null &
-  echo $! > "$RUN/$1.pid"; echo "${4:-4096}" > "$RUN/$1.ctx"
-}
-
-wait_ready() {  # a first start on a small machine loads 7 GB and compiles its kernels: GitHub's 3-core Mac took over 3 minutes
-  local limit=${DAWNR_START_SECONDS:-600} i n pid
-  for i in $(seq 1 "$limit"); do
-    healthy "$SP" && healthy "$BP" && return 0
-    for n in student base; do
-      pid=$(cat "$RUN/$n.pid" 2>/dev/null || true)
-      if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
-        echo "dawnr: the $n model server stopped while loading; the end of $RUN/$n.log:" >&2; tail -5 "$RUN/$n.log" >&2; return 1
-      fi
-    done
-    [ $((i % 60)) = 0 ] && echo "  still loading the models ($i s)..." >&2
+start_gateway() {
+  healthy "$BP" && return 0
+  gateway_cli validate || return 1
+  mkdir -p "$RUN"
+  nohup "$DAWNR_PYTHON" "$DAWNR_REPO/locallm/model_gateway.py" serve --home "$DAWNR_HOME" --port "$BP" \
+    > "$RUN/model-gateway.log" 2>&1 < /dev/null &
+  echo $! > "$RUN/model-gateway.pid"
+  for _ in $(seq 1 "${DAWNR_START_SECONDS:-30}"); do
+    healthy "$BP" && return 0
+    if ! kill -0 "$(cat "$RUN/model-gateway.pid")" 2>/dev/null; then
+      echo "dawnr: the model gateway stopped while starting; see $RUN/model-gateway.log" >&2
+      return 1
+    fi
     sleep 1
   done
-  echo "dawnr: the model servers did not come up in $limit s; see $RUN/*.log" >&2; return 1
+  echo "dawnr: the model gateway did not become ready; see $RUN/model-gateway.log" >&2
+  stop_all
+  return 1
 }
 
 stop_all() {
-  for n in student base; do
-    if [ -f "$RUN/$n.pid" ]; then kill "$(cat "$RUN/$n.pid")" 2>/dev/null || true; rm -f "$RUN/$n.pid"; fi
-    rm -f "$RUN/$n.ctx"
-  done
+  if [ -f "$RUN/model-gateway.pid" ]; then
+    kill "$(cat "$RUN/model-gateway.pid")" 2>/dev/null || true
+    rm -f "$RUN/model-gateway.pid"
+  fi
 }
 
 sandbox_check() {  # prints why model-written Python cannot be sandboxed here, and fails; silent when it can
@@ -310,43 +251,18 @@ own_paths() {
   done
 }
 
-both_up() {  # start the two models if they are not running, and stop them again on the way out
-  if [ -n "${DAWNR_WRITER_URL:-}" ]; then base_up; return 0; fi   # the writer is elsewhere: only the base runs here
-  started=0
-  prepare_pair
-  if ! { healthy "$SP" && healthy "$BP"; }; then
-    echo "starting the models (half a minute here, a few minutes the first time on a small machine)..." >&2
-    # on the way out only what this command started is stopped: a base model the assistant left loaded stays
-    local had_student=0 had_base=0
-    healthy "$SP" && had_student=1; healthy "$BP" && had_base=1
-    trap "[ $had_student = 1 ] || stop_one student $SP; [ $had_base = 1 ] || stop_one base $BP" EXIT
-    start_both; started=1
-    wait_ready
-  fi
-}
-
-student_up() {  # only the model that writes t: start it if it is not running, and stop it again on the way out
-  started=0
-  [ -z "${DAWNR_WRITER_URL:-}" ] || return 0
-  if ! healthy "$SP"; then
-    echo "starting the model (a quarter of a minute here, longer the first time on a small machine)..." >&2
-    start_one student "$STUDENT_GGUF" "$SP"; started=1
-    trap '[ $started = 1 ] && stop_all' EXIT
-    for _ in $(seq 1 "${DAWNR_START_SECONDS:-600}"); do healthy "$SP" && break; sleep 1; done
-    healthy "$SP" || { echo "dawnr: the model did not come up; see $RUN/student.log" >&2; exit 1; }
-  fi
-}
-
-base_up() {  # only the base model, for what is answered from the person's files
-  started=0
+gateway_up() {
   if ! healthy "$BP"; then
-    echo "starting the base model..." >&2
-    start_one base "$BASE_GGUF" "$BP" "$BASE_CTX"; started=1
-    trap '[ $started = 1 ] && stop_all' EXIT
-    for _ in $(seq 1 "${DAWNR_START_SECONDS:-600}"); do healthy "$BP" && break; sleep 1; done
-    healthy "$BP" || { echo "dawnr: the base model did not come up; see $RUN/base.log" >&2; exit 1; }
+    echo "starting Dawnr's local model gateway..." >&2
+    start_gateway || exit 1
+    trap 'stop_all' EXIT
   fi
+  sent_away
 }
+
+both_up() { gateway_up; }
+student_up() { gateway_up; }
+base_up() { gateway_up; }
 
 # no command, in a terminal: the assistant. Its own options may come first (`dawnr --read-only`).
 case ${1:-} in
@@ -355,6 +271,9 @@ case ${1:-} in
   *) cmd=$1; shift;;
 esac
 case $cmd in
+  model)
+    gateway_cli "$@"
+    ;;
   assistant|do)
     # locallm/dawnr_cli.py over the agent and the harness (DAWNR-AGENT.md). It works in the caller's folder, so
     # nothing here changes directory; only the base model runs
@@ -363,31 +282,15 @@ case $cmd in
     # model is started or stopped. A bad value is reported and nothing is loaded. This runs from locallm/ so that `-c`
     # cannot import a module of the same name from the person's folder.
     (cd "$DAWNR_REPO/locallm" && "$DAWNR_PYTHON" -c 'import sys, dawnr_cli; sys.exit(2 if dawnr_cli.settings_refused() else 0)') || exit 2
-    # The model stays loaded after the assistant leaves, so the next task starts at once, and unloads itself after
-    # a quarter of an hour unused (DAWNR_IDLE seconds; `dawnr serve stop` unloads it now)
-    if healthy "$BP" && [ "$(cat "$RUN/base.ctx" 2>/dev/null || echo 4096)" -lt "$BASE_CTX" ]; then
-      if healthy "$SP"; then
-        echo "dawnr: both models are loaded, so the base model keeps its small window; \`dawnr serve stop\` first gives the assistant the large one" >&2
-      else stop_one base "$BP"; fi
-    fi
-    if ! healthy "$BP"; then
-      echo "starting the base model (it stays loaded for the next task, and unloads itself when idle)..." >&2
-      start_one base "$BASE_GGUF" "$BP" "$BASE_CTX" "${DAWNR_IDLE:-900}"
-      for _ in $(seq 1 "${DAWNR_START_SECONDS:-600}"); do healthy "$BP" && break; sleep 1; done
-      healthy "$BP" || { echo "dawnr: the base model did not come up; see $RUN/base.log" >&2; exit 1; }
-    fi
-    # The system-and-tools prefix processed alone first (locallm/dawnr_warm.py): the server then takes the task's
-    # first call up from a checkpoint at the prefix's end instead of processing the 2,200 tokens again (19 s on six
-    # CPU cores, measured). One cheap request when the checkpoint is still there; never a reason to stop
-    "$DAWNR_PYTHON" "$DAWNR_REPO/locallm/dawnr_warm.py" --host "127.0.0.1:$BP" --cwd "$PWD" "$@" 2>/dev/null || true
-    "$DAWNR_PYTHON" "$DAWNR_REPO/locallm/dawnr_cli.py" --host "127.0.0.1:$BP" --cwd "$PWD" "$@"
+    gateway_up
+    "$DAWNR_PYTHON" "$DAWNR_REPO/locallm/dawnr_cli.py" --host "127.0.0.1:$BP" --name assistant --cwd "$PWD" "$@"
     ;;
   prove)
     [ $# -ge 1 ] && [ "${1#--}" = "$1" ] || { echo 'usage: dawnr prove SPEC.t [--test "assert f(x) == y" ...] [--answers N] [--save-python FILE] [--save-t FILE] [--certificate FILE]' >&2; exit 2; }
     [ -f "$1" ] || { echo "dawnr: no such file: $1" >&2; exit 2; }
     SPEC=$(abspath "$1"); shift
     own_paths "$@"
-    student_up; sent_away
+    student_up
     cd "$DAWNR_REPO"
     T_MIN_KERNELS=${T_MIN_KERNELS:-1} "$DAWNR_PYTHON" t/prove.py prove --student "$STUDENT_AT" ${WRITER[@]+"${WRITER[@]}"} --spec "$SPEC" ${ARGS[@]+"${ARGS[@]}"}
     ;;
@@ -396,20 +299,20 @@ case $cmd in
     QUESTION=$1; shift
     own_paths "$@"
     why=$(sandbox_check) || { echo "dawnr: model-written Python only runs in a sandbox, and $why" >&2; exit 1; }
-    both_up; sent_away
+    both_up
     cd "$DAWNR_REPO"
-    "$DAWNR_PYTHON" t/prove.py spec --student "$STUDENT_AT" ${WRITER[@]+"${WRITER[@]}"} --python "127.0.0.1:$BP" --text "$QUESTION" ${ARGS[@]+"${ARGS[@]}"}
+    "$DAWNR_PYTHON" t/prove.py spec --student "$STUDENT_AT" ${WRITER[@]+"${WRITER[@]}"} --python "127.0.0.1:$BP" --python-name reference --text "$QUESTION" ${ARGS[@]+"${ARGS[@]}"}
     ;;
   ask)
     [ $# -ge 1 ] && [ "${1#--}" = "$1" ] || { echo 'usage: dawnr ask "QUESTION" --test "assert f(x) == y" [--test ...] [--save-python FILE] [--certificate FILE]' >&2; exit 2; }
     QUESTION=$1; shift
     own_paths "$@"
     why=$(sandbox_check) || { echo "dawnr: model-written Python only runs in a sandbox, and $why" >&2; exit 1; }
-    both_up; sent_away
+    both_up
     cd "$DAWNR_REPO"
     # --consistency 5: five more Python solutions sampled at 0.8 must not find the specification false
     # (t/PREDICT-2026-10-02-ambiguity.md: 80% -> 87% of shown answers right); a later --consistency overrides it
-    T_MIN_KERNELS=${T_MIN_KERNELS:-1} "$DAWNR_PYTHON" t/answer.py --student "$STUDENT_AT" ${WRITER[@]+"${WRITER[@]}"} --python "127.0.0.1:$BP" \
+    T_MIN_KERNELS=${T_MIN_KERNELS:-1} "$DAWNR_PYTHON" t/answer.py --student "$STUDENT_AT" ${WRITER[@]+"${WRITER[@]}"} --python "127.0.0.1:$BP" --python-name reference \
       --consistency 5 --text "$QUESTION" ${ARGS[@]+"${ARGS[@]}"}
     ;;
   verify)
@@ -420,7 +323,7 @@ case $cmd in
     FILE=$(abspath "$1"); shift
     own_paths "$@"
     why=$(sandbox_check) || { echo "dawnr: your Python only runs in a sandbox here, and $why" >&2; exit 1; }
-    student_up; sent_away
+    student_up
     cd "$DAWNR_REPO"
     T_MIN_KERNELS=${T_MIN_KERNELS:-1} "$DAWNR_PYTHON" t/verify_py.py --student "$STUDENT_AT" ${WRITER[@]+"${WRITER[@]}"} --file "$FILE" ${ARGS[@]+"${ARGS[@]}"}
     ;;
@@ -491,15 +394,15 @@ case $cmd in
     ;;
   serve)
     case ${1:-status} in
-      start) start_both; wait_ready && echo "the models are up";;
+      start) start_gateway && echo "the model gateway is up";;
       stop) stop_all; echo "stopped";;
-      status) for p in "$SP" "$BP"; do healthy "$p" && echo "port $p: up" || echo "port $p: down"; done;;
+      status) healthy "$BP" && echo "model gateway at 127.0.0.1:$BP: up" || echo "model gateway at 127.0.0.1:$BP: down";;
       api)
         # the same gate behind a local HTTP API, and a page in the browser over it (t/serve_api.py): loopback only,
-        # a token made at start; the models stay up while it runs and stop with it if this started them
-        both_up; sent_away
+        # a token made at start; the provider gateway remains available while the API runs
+        both_up
         cd "$DAWNR_REPO"
-        "$DAWNR_PYTHON" t/serve_api.py --student "$STUDENT_AT" ${DAWNR_WRITER_MODEL:+--writer "$DAWNR_WRITER_MODEL"} --base "127.0.0.1:$BP" --port "${DAWNR_API_PORT:-8713}" --home "$DAWNR_HOME" "${@:2}"
+        "$DAWNR_PYTHON" t/serve_api.py --student "$STUDENT_AT" --base "127.0.0.1:$BP" --port "${DAWNR_API_PORT:-8713}" --home "$DAWNR_HOME" "${@:2}"
         ;;
       *) echo "dawnr serve start|stop|status|api" >&2; exit 2;;
     esac;;
@@ -512,7 +415,7 @@ case $cmd in
     # Everything dawnr kept about the person's work on this machine (PRIVACY.md lists it): the agent's journal and
     # state, in the default state folder and in each folder given with --state, the API's jobs (the text and files
     # given to the page), the run folder (logs, pids, the page's token).
-    # --all also erases the models and everything install.sh fetched; the launcher then needs install.sh again.
+    # --all also erases provider configuration and installed tools; model files and provider accounts are not Dawnr-managed.
     [ $# -eq 0 ] || [ "${1:-}" = --all ] || { echo 'usage: dawnr forget [--all]' >&2; exit 2; }
     stop_all 2>/dev/null || true
     case $(uname -s) in
@@ -544,30 +447,27 @@ case $cmd in
       rm -f -- "$FOLDERS" && echo "erased $FOLDERS" && gone=$((gone + 1))
     fi
     if [ "${1:-}" = --all ]; then
-      # the *.tmp folders are what install.sh unpacks into before moving into place, left by an install that stopped
+      # Provider profiles contain endpoint names and credential-variable names, never API keys or model files.
+      if [ -e "$DAWNR_HOME/providers.json" ] || [ -L "$DAWNR_HOME/providers.json" ]; then
+        rm -f -- "$DAWNR_HOME/providers.json" && echo "erased $DAWNR_HOME/providers.json" && gone=$((gone + 1))
+      fi
       for d in "$DAWNR_HOME/models" "$DAWNR_HOME/downloads" "$DAWNR_HOME/llama.cpp" "$DAWNR_HOME/provers" "$DAWNR_HOME/pylib" "$DAWNR_HOME/env" \
           "$DAWNR_HOME/llama.cpp.tmp" "$DAWNR_HOME/cudart.tmp" "$DAWNR_HOME/pylib.tmp"; do
         [ -e "$d" ] || continue
         rm -rf -- "$d" && echo "erased $d" && gone=$((gone + 1))
       done
-      echo "the models and what install.sh fetched are gone; run install.sh again before the next dawnr command"
+      echo "provider settings and Dawnr-installed tools are gone; run install.sh again before the next dawnr command"
     fi
     [ $gone -gt 0 ] || echo "nothing was kept"
-    echo "dawnr sends nothing anywhere; what this does not erase, and why, is in PRIVACY.md (Erasing)"
+    echo "dawnr has no account or telemetry; configured hosted providers receive model requests. See PRIVACY.md (What leaves this machine)."
     ;;
   doctor)
     echo "dawnr $(cat "$DAWNR_REPO/VERSION" 2>/dev/null || echo unknown) at $DAWNR_REPO, data in $DAWNR_HOME"
     echo "python: $("$DAWNR_PYTHON" -V 2>&1)"
-    echo "model server: $(LD_LIBRARY_PATH="$(dirname "$LLAMA_SERVER"):${LD_LIBRARY_PATH:-}" "$LLAMA_SERVER" --version 2>&1 | grep -m1 -i version || echo MISSING) (${DAWNR_BUILD:-cpu} build)"
-    for f in "$STUDENT_GGUF" "$BASE_GGUF"; do
-      [ -s "$f" ] && echo "model: $(basename "$f") ($(du -Lh "$f" | cut -f1))" || echo "model: $(basename "$f") MISSING"
-    done
+    echo "configured model endpoints:"
+    gateway_cli list
+    healthy "$BP" && echo "model gateway: up" || echo "model gateway: stopped"
     if [ -n "${T_DAFNY:-}" ] && ! out=$("$T_DAFNY" --version 2>&1); then echo "dafny: CANNOT RUN: ${out%%$'\n'*}"; fi
-    if command -v nvidia-smi >/dev/null && link=$(nvidia-smi --query-gpu=name,pcie.link.gen.gpucurrent,pcie.link.gen.max --format=csv,noheader 2>/dev/null | head -1); then
-      # the link generation is read now; the card lowers it while idle, so a low number here is normal, and a low
-      # number under load is what makes prompt reading on the card slow. With DAWNR_GPU_LAYERS=0 the card is not used
-      echo "card: ${link%%,*}, PCIe generation$(echo "$link" | cut -d, -f2) of$(echo "$link" | cut -d, -f3) now$([ "${DAWNR_GPU_LAYERS:-}" = 0 ] && echo " (not used: DAWNR_GPU_LAYERS=0)")"
-    fi
     if command -v pdftotext >/dev/null; then echo "PDFs: read with pdftotext"
     elif PYTHONPATH="$DAWNR_HOME/pylib" "$DAWNR_PYTHON" -c 'import pypdfium2; pypdfium2.PdfDocument.new()' >/dev/null 2>&1; then echo "PDFs: read with PDFium (dawnr's own copy)"
     else echo "PDFs: NO READER (run install.sh again, or install poppler)"; fi

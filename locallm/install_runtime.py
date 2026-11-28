@@ -97,10 +97,9 @@ def main():
     entries.add_argument('path', type=Path)
     entries.add_argument('base_url')
     write = sub.add_parser('write')
-    for name in ('repo', 'home', 'bin-dir', 'python', 'server', 'build', 'student', 'base'):
+    for name in ('repo', 'home', 'bin-dir', 'python'):
         write.add_argument('--' + name, required=True)
     write.add_argument('--dafny')
-    write.add_argument('--draft', action='store_true')
     write.add_argument('--invariant', action='store_true')
     args = parser.parse_args()
     if args.command == 'check-manifest':
@@ -116,12 +115,9 @@ def main():
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return
-    settings = {'DAWNR_PYTHON': args.python, 'LLAMA_SERVER': args.server,
-                'DAWNR_BUILD': args.build, 'STUDENT_GGUF': args.student, 'BASE_GGUF': args.base}
+    settings = {'DAWNR_PYTHON': args.python}
     if args.dafny:
         settings['T_DAFNY'] = args.dafny
-    if args.draft:
-        settings['BASE_DRAFT'] = 'mtp'
     if args.invariant:
         settings['DOTNET_SYSTEM_GLOBALIZATION_INVARIANT'] = '1'
     configure(Path(args.repo), Path(args.home), Path(args.bin_dir), settings)

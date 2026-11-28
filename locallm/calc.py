@@ -4,12 +4,15 @@ written separately and computed exactly gives the same number (2026-10-05).
     python3 locallm/calc.py --host 127.0.0.1:8712 "A shop sells pens at $1.20 each. What do 15 pens cost with 10% off?"
         [--ways 3] [--needed 1] [--json OUT.json]
 
-`dawnr calc` is this.
+`dawnr calc` is this. The working is returned as a JSON Schema `program` string; the local evaluator, not the model,
+decides whether it is safe arithmetic.
 
 A language model that answers a sum in prose can set it up right and still get the arithmetic wrong; PAL (Gao et
 al., arXiv:2211.10435) has the model write the steps as a program and leaves the solving to an interpreter. The
 first build of this command was that alone: the working held by a grammar (llama-server's `grammar` field) to
-comment lines and assignments of arithmetic, computed exactly, and shown when the workings agreed. Measured on
+comment lines and assignments of arithmetic, computed exactly, and shown when the workings agreed. Those
+measurements describe that earlier grammar-based implementation, not the current provider-based JSON Schema path.
+Measured on
 GSM8K (arXiv:2110.14168; K1 to K5 of locallm/PREDICT-2026-10-05-calc.md, 300 problems, the base model) it lost to
 the model simply reasoning in prose: the first working was right on 239 where the prose answer was right on 279,
 because held to assignments the model sets a problem up without having reasoned about it; the gate over three
@@ -18,7 +21,7 @@ workings showed 203 answers, 94.6% of them right, where prose showed 300 at 93.0
 So the two are made to check each other, which is the rule "two independent formalisations must agree" of
 Trustworthy Tax Reasoning (arXiv:2508.21051) and the reason CRANE (arXiv:2502.09061) lets a model reason freely
 before it is constrained. The model answers once in prose, step by step, as it does best. It is then asked, without
-being shown that reasoning, for the working under the grammar, several times. Three things that are not the model
+being shown that reasoning, for the working in a structured response, several times. Three things that are not the model
 stand between it and the person. Research receipt f8e8dafb74c0.
 
   the evaluator   reads a working's assignments with Python's own parser, admits only numbers, names already
@@ -52,6 +55,21 @@ SYSTEM = ("You work out questions that have numbers in them. Write the working a
           "what each step is, and assignments that use only numbers from the question, names you have assigned, and "
           "+ - * / // % ** with min, max, abs, round, floor, ceil. Do the arithmetic in the assignments, not in your "
           "head. The last line assigns the result to `answer`.")
+WORKING_SYSTEM = (SYSTEM + " Return one JSON object with a `program` string containing only that working, with "
+                  "newlines escaped as JSON. Do not include markdown or extra fields.")
+WORKING_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "dawnr_arithmetic_working",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {"program": {"type": "string"}},
+            "required": ["program"],
+            "additionalProperties": False,
+        },
+    },
+}
 TEMPERATURE = 0.7
 # The working ends at its first assignment to `answer`: any other name may be assigned before it (`target` is every
 # name but that one), so a model that would go on to print or restate the result has nowhere to go.
@@ -219,9 +237,16 @@ def reasoned_number(reply: str) -> Fraction | None:
 
 
 def ask(host: str, question: str, temperature: float, seed: int, post=rag_rgb._post) -> str:
-    body = {"messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": question}],
-            "temperature": temperature, "seed": seed, "max_tokens": 400, "grammar": GRAMMAR}
-    return post(f"http://{host}/v1/chat/completions", body)["choices"][0]["message"]["content"] or ""
+    body = {"messages": [{"role": "system", "content": WORKING_SYSTEM}, {"role": "user", "content": question}],
+            "temperature": temperature, "seed": seed, "max_tokens": 400,
+            "response_format": WORKING_RESPONSE_FORMAT}
+    reply = post(f"http://{host}/v1/chat/completions", body)["choices"][0]["message"]["content"] or ""
+    try:
+        result = json.loads(reply)
+    except (TypeError, ValueError):
+        return ""
+    program = result.get("program") if isinstance(result, dict) else None
+    return program if isinstance(program, str) else ""
 
 
 def judge(question: str, programs: list[str], grounded: bool = True) -> dict:
@@ -318,7 +343,7 @@ def _render_settled(r: dict) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--host", required=True, help="host:port of a llama-server holding the base model")
+    ap.add_argument("--host", required=True, help="host:port of an OpenAI-compatible chat-completions endpoint")
     ap.add_argument("--ways", type=int, default=3, help="how many times the working is asked for")
     ap.add_argument("--needed", type=int, default=1, help="how many workings must compute the number the reasoning ends on")
     ap.add_argument("--json", type=Path)

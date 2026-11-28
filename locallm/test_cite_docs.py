@@ -1,4 +1,6 @@
 """cite_docs.py: passages, BM25 picking, and how a cited reply or a refusal is shown (no model server)."""
+import json
+
 from locallm import cite_docs as cd, rag_cite as rc
 
 NOTES = """The lab moved to building C in March. Its door code is 4417.
@@ -36,14 +38,29 @@ def test_render_shows_each_claim_with_its_quote_and_source_or_says_it_is_not_the
     assert cd.render(rc.REJECT, docs).startswith("NOT IN YOUR FILES")
 
 
-def test_ask_sends_the_grammar_that_binds_quotes_to_the_picked_passages():
+def test_ask_uses_a_json_schema_with_only_exact_source_sentences():
     docs = [{"title": "a", "sentences": ["Its door code is 4417."]}]
     seen = {}
 
     def post(url, body):
-        seen.update(body); return {"choices": [{"message": {"content": rc.REJECT}}]}
+        seen.update(body)
+        return {"choices": [{"message": {"content": json.dumps({"refused": True, "claims": []})}}]}
     assert cd.ask("h:1", "door code?", docs, post=post) == rc.REJECT
-    assert '"Its door code is 4417."' in seen["grammar"] and seen["temperature"] == 0
+    schema = seen["response_format"]["json_schema"]
+    assert schema["name"] == cd.CITE_SCHEMA_NAME and schema["strict"] is True
+    assert schema["schema"]["properties"]["claims"]["items"]["properties"]["source"]["enum"] == [
+        "Document 1: Its door code is 4417."]
+    assert "grammar" not in seen and seen["temperature"] == 0
+
+
+def test_ask_discards_claims_not_bound_to_one_of_the_source_sentences():
+    docs = [{"title": "a", "sentences": ["Its door code is 4417."]}]
+
+    def post(url, body):
+        return {"choices": [{"message": {"content": json.dumps({
+            "refused": False, "claims": [{"claim": "4417", "source": "Document 1: The code is 1234."}],
+        })}}]}
+    assert cd.ask("h:1", "door code?", docs, post=post) == ""
 
 
 ZH = "发票编号为2291。应付总额为1250美元，须于2026年3月3日前支付。如有疑问，请联系accounts@harbor.example。货物将运至码头办公室。"

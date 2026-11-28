@@ -1,8 +1,7 @@
-"""The first CLI steps work before configuration or expensive model startup."""
+"""The first CLI steps work before configuration or provider-gateway startup."""
 import os
 from pathlib import Path
 import shlex
-import socket
 import subprocess
 import sys
 
@@ -27,7 +26,7 @@ def test_every_launcher_is_executable_in_the_repository():
 @pytest.mark.parametrize('args', [[], ['--help'], ['help'], ['help', 'ask'],
                                    ['do', '--help'], ['ask', 'example', '--help'],
                                    ['serve', '--help']])
-def test_help_never_loads_configuration_or_starts_a_model(tmp_path, args):
+def test_help_never_loads_configuration_or_starts_the_gateway(tmp_path, args):
     data = tmp_path / 'data'
     data.mkdir()
     marker = tmp_path / 'configuration-was-read'
@@ -63,31 +62,54 @@ def test_custom_storage_and_quoted_paths_survive_install_and_reinstall(tmp_path)
     bins = tmp_path / 'local bin'
     (repo/'bin').mkdir(parents=True)
     source = repo/'bin/dawnr'
-    source.write_text('#!/usr/bin/env bash\n. "$DAWNR_HOME/env"\nprintf "%s\\n" "$DAWNR_REPO" "$STUDENT_GGUF" "$DAWNR_THREADS" "$1"\n')
+    source.write_text('#!/usr/bin/env bash\n. "$DAWNR_HOME/env"\nprintf "%s\\n" "$DAWNR_REPO" "$T_DAFNY" "$DAWNR_MAX_ROUNDS" "$DAWNR_MAX_STEPS" "$1"\n')
     source.chmod(0o755)
     before = source.read_bytes()
     bins.mkdir()
     (bins/'dawnr').symlink_to(source)  # the installer's old layout
     data.mkdir()
-    (data/'env').write_text('DAWNR_THREADS=3\nDAWNR_HOME=stale\n')
-    model = str(data/"weights' $(touch should-not-exist).gguf")
-    configure(repo, data, bins, {'STUDENT_GGUF': model, 'DAWNR_BUILD': 'cpu'})
-    configure(repo, data, bins, {'STUDENT_GGUF': model, 'DAWNR_BUILD': 'cpu'})
+    (data/'env').write_text('DAWNR_MAX_STEPS=40\nDAWNR_HOME=stale\n')
+    dafny = str(data/"Dafny's path $(touch should-not-exist)")
+    configure(repo, data, bins, {'T_DAFNY': dafny, 'DAWNR_MAX_ROUNDS': '5'})
+    configure(repo, data, bins, {'T_DAFNY': dafny, 'DAWNR_MAX_ROUNDS': '5'})
     env = {k:v for k,v in os.environ.items() if k != 'DAWNR_HOME'}
     result = subprocess.run([str(bins/'dawnr'), 'a task with spaces'], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [str(repo), model, '3', 'a task with spaces']
+    assert result.stdout.splitlines() == [str(repo), dafny, '5', '40', 'a task with spaces']
     assert source.read_bytes() == before and not (bins/'dawnr').is_symlink()
     assert not (tmp_path/'should-not-exist').exists()
     assert (data/'env').stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize('option', ['--home', '--model', '--student', '--release', '--build'])
-def test_installer_missing_option_value_is_reported_before_downloads(option):
-    result = subprocess.run(['bash', str(ROOT/'install.sh'), option], capture_output=True, text=True, timeout=5)
-    assert result.returncode == 2 and option+' needs a value' in result.stderr
+def test_installed_launcher_configures_a_provider_without_starting_its_gateway(tmp_path):
+    data, bins = tmp_path / "data", tmp_path / "bin"
+    configure(ROOT, data, bins, {"DAWNR_PYTHON": sys.executable})
+    env = {**os.environ, "DAWNR_HOME": str(data), "HOME": str(tmp_path)}
+
+    def dawnr(*args):
+        return subprocess.run([str(bins / "dawnr"), *args], env=env, capture_output=True, text=True, timeout=10)
+
+    added = dawnr("model", "add", "hosted", "--url", "https://models.example/v1", "--model", "model-id",
+                  "--api-key-env", "MODEL_KEY")
+    assert added.returncode == 0 and "added hosted" in added.stdout, added.stderr
+    selected = dawnr("model", "use", "hosted", "--role", "writer")
+    assert selected.returncode == 0 and "selected hosted for writer" in selected.stdout, selected.stderr
+    listing = dawnr("model", "list")
+    assert listing.returncode == 0 and "writer: hosted" in listing.stdout, listing.stderr
+    assert not (data / "run" / "model-gateway.pid").exists()
+
+
+def test_installer_missing_home_value_is_reported_before_downloads():
+    result = subprocess.run(['bash', str(ROOT/'install.sh'), '--home'], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 2 and '--home needs a value' in result.stderr
     assert 'unbound variable' not in result.stderr
+
+
+@pytest.mark.parametrize('option', ['--model', '--student', '--release', '--build'])
+def test_installer_no_longer_accepts_model_install_options(option):
+    result = subprocess.run(['bash', str(ROOT/'install.sh'), option], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 2 and f'unknown option {option}' in result.stderr
 
 
 @pytest.mark.parametrize('content', ['', 'invalid model.gguf\n',
@@ -133,12 +155,6 @@ def test_manifest_refuses_two_entries_for_one_local_file(tmp_path):
         check_manifest(path)
 
 
-def test_installer_refuses_a_release_tag_that_is_not_a_plain_name():
-    result = subprocess.run(['bash', str(ROOT/'install.sh'), '--release', '../elsewhere'],
-                            capture_output=True, text=True, timeout=5)
-    assert result.returncode == 2 and '--release takes a tag' in result.stderr
-
-
 def test_the_persons_tool_folders_join_a_bare_path(tmp_path):
     # An editor's MCP client or a service starts dawnr with a PATH like /usr/local/bin:/usr/bin, where Lean and the Rust
     # toolchain Verus runs are not; two of the seven provers then read as undecided (2026-10-24). The launcher adds
@@ -156,21 +172,11 @@ def test_the_persons_tool_folders_join_a_bare_path(tmp_path):
     assert result.stdout == 'dawnr 9.9.9-from-the-tool-folder\n', result.stderr
 
 
-def test_a_bad_rounds_or_steps_setting_stops_the_assistant_before_a_model_is_started(tmp_path):
-    # locallm/dawnr_cli.py reads DAWNR_MAX_ROUNDS and DAWNR_MAX_STEPS, but the launcher runs it only once the base
-    # model is up. A stand-in model server records that it was started and never answers.
-    data, started = tmp_path / 'data', tmp_path / 'the-model-was-started'
+def test_a_bad_rounds_or_steps_setting_stops_the_assistant_before_the_gateway_starts(tmp_path):
+    # locallm/dawnr_cli.py checks these settings before the launcher starts the provider gateway.
+    data = tmp_path / 'data'
     data.mkdir()
-    server, weights = tmp_path / 'llama-server', tmp_path / 'base.gguf'
-    server.write_text('#!/bin/sh\ntouch ' + shlex.quote(str(started)) + '\n')
-    server.chmod(0o755)
-    weights.write_text('weights')
-    with socket.socket() as s:                                  # a port nothing listens on
-        s.bind(('127.0.0.1', 0))
-        port = s.getsockname()[1]
-    (data / 'env').write_text(f'DAWNR_PYTHON={shlex.quote(sys.executable)}\nDAWNR_REPO={shlex.quote(str(ROOT))}\n'
-                              f'LLAMA_SERVER={shlex.quote(str(server))}\nBASE_GGUF={shlex.quote(str(weights))}\n'
-                              f'DAWNR_BASE_PORT={port}\nDAWNR_START_SECONDS=1\n')
+    (data / 'env').write_text(f'DAWNR_PYTHON={shlex.quote(sys.executable)}\nDAWNR_REPO={shlex.quote(str(ROOT))}\n')
     # dawnr is started from the person's folder, and what is in it belongs to them: a module there named dawnr_cli, or
     # named like a module the launcher's check imports, must never be run by the check
     planted = tmp_path / 'a-module-in-the-folder-ran'
@@ -187,11 +193,7 @@ def test_a_bad_rounds_or_steps_setting_stops_the_assistant_before_a_model_is_sta
         assert (result.returncode, result.stdout) == (2, ''), result.stderr
         assert result.stderr == (f"dawnr: {name}={bad!r} is not a whole number above 0; set it to one, or unset it for "
                                  f"the default of {default}\n")
-        assert not started.exists() and not planted.exists()
-    # with good settings the stand-in does start: the refusals above come from the settings, not from a launcher that
-    # starts nothing
-    result = dawnr(DAWNR_MAX_ROUNDS='30', DAWNR_MAX_STEPS=' 60 ')
-    assert result.returncode == 1 and 'the base model did not come up' in result.stderr and started.exists()
+        assert not (data / 'run' / 'model-gateway.pid').exists() and not planted.exists()
     assert not planted.exists()
 
 
@@ -276,11 +278,11 @@ def test_forget_leaves_nothing_of_what_dawnr_kept_in_any_place_it_keeps_it(tmp_p
     (job / 'files').mkdir(parents=True)
     (job / 'files' / 'invoice.txt').write_text('Total due: 120\n')
     (job / 'stdout.txt').write_text('the answer\n')
-    # the run folder: a model server's log, the API's token, the file that opens the page; no process id
+    # the run folder: a gateway log, the API's token, and the file that opens the page; no process id
     (data / 'run').mkdir(exist_ok=True)
-    for name in ('base.log', 'api.token', 'open.html'):
+    for name in ('model-gateway.log', 'api.token', 'open.html'):
         (data / 'run' / name).write_text('kept\n')
-    # what install.sh puts in the data folder, and the folders it unpacks into when it stops before moving them
+    # current tools and legacy model-runtime paths that `dawnr forget --all` must remove
     installed = ['models/dawnr.gguf', 'downloads/llama.tar.gz.part', 'llama.cpp/llama-server', 'provers/dafny/dafny',
                  'pylib/pypdfium2/__init__.py', 'llama.cpp.tmp/llama-server', 'cudart.tmp/libcudart.so',
                  'pylib.tmp/pypdfium2/__init__.py']
@@ -293,7 +295,7 @@ def test_forget_leaves_nothing_of_what_dawnr_kept_in_any_place_it_keeps_it(tmp_p
     # what is left: of the two state folders nothing, of the data folder only what install.sh put there (or nothing)
     left = [str(p) for p in (default, given) if os.path.lexists(p)] + sorted(p.name for p in data.iterdir())
     assert left == ([] if args else sorted({rel.split('/')[0] for rel in installed} | {'env'})), f'left: {left}\n{got.stdout}'
-    assert 'PRIVACY.md (Erasing)' in got.stdout.splitlines()[-1]     # what it does not erase is said, and where
+    assert 'PRIVACY.md (What leaves this machine)' in got.stdout.splitlines()[-1]
 
 
 def test_forget_keeps_a_recorded_folder_that_is_not_a_dawnr_state_folder(tmp_path):

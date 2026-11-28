@@ -122,9 +122,19 @@ def served(replies: dict, values: dict | None = None):
     def post(url, body):
         seen.append(body)
         said = body["messages"][-1]["content"]
+        response_format = body.get("response_format", {}).get("json_schema", {})
+        if response_format.get("name") == ex.HELD_SCHEMA_NAME:
+            field_name = said.rsplit("\n\nField: ", 1)[1].split(":")[0]
+            answer = replies[field_name]
+            if answer == ex.NONE:
+                held = {"sentence": ex.NONE, "words": ""}
+            else:
+                match = re.fullmatch(r"S(\d+): (.+)", answer, re.S)
+                held = {"sentence": "S" + match[1], "words": match[2]} if match else {"sentence": "NONE", "words": ""}
+            return {"choices": [{"message": {"content": json.dumps(held)}}]}
         if "response_format" in body:
             return {"choices": [{"message": {"content": json.dumps({"answer": (values or {}).get(said.rsplit("Question:\n", 1)[1])})}}]}
-        return {"choices": [{"message": {"content": replies[said.rsplit("Field: ", 1)[1].split(":")[0]]}}]}
+        raise AssertionError("document extraction requests must use a supported JSON schema")
     post.seen = seen
     return post
 
@@ -139,23 +149,25 @@ def test_each_field_comes_back_with_its_sentence_and_file_or_is_left_empty(tmp_p
                    "po": "NONE", "weight": "S3: dock office"}, {"who sent the invoice": "Harbor  Supply"})
     rows = {r["name"]: r for r in ex.extract("h:1", fields, sentences, post)}
     assert rows["total"]["value"] == 1250.0 and rows["total"]["words"] == "1,250.00" and rows["total"]["n"] == 2
-    # a text field: the words of the free reading, the sentence of the grammar-held one
+    # a text field: the words of the free reading, the sentence of the schema-held one
     assert rows["due"]["value"] == "2026-03-03" and rows["vendor"]["value"] == "Harbor Supply" and rows["vendor"]["file"] == "invoice.txt"
     assert rows["vendor"]["n"] == 1 and rows["vendor"]["sentence"] == "Invoice 2291 from Harbor Supply."
     assert rows["po"] == {"name": "po", "kind": "text", "value": None, "why": "no sentence shown states it"}
-    assert rows["weight"]["value"] is None and rows["weight"]["why"] == "the words picked hold no number"
-    # every free reading is asked before any grammar-held one, and the document is sent the same way within each
+    assert rows["weight"]["value"] is None and rows["weight"]["why"] == "no sentence shown states it"
+    # every free reading is asked before any source-span reading, and the document is sent the same way within each
     # kind, so the server reads it once for each kind of reading
-    assert [("response_format" in body) for body in post.seen] == [True, True, False, False, False, False]
+    assert all("response_format" in body for body in post.seen)
     free, held = post.seen[:2], post.seen[2:]
     assert len({body["messages"][-1]["content"].rsplit("\n\nQuestion:\n", 1)[0] for body in free}) == 1
     assert len({body["messages"][-1]["content"].rsplit("\n\nField: ", 1)[0] for body in held}) == 1
-    assert all(body["messages"][0]["content"] == ex.VALUE_SYSTEM for body in free) and all(body["messages"][0]["content"] == ex.SYSTEM for body in held)
-    assert len(held) == 4 and all(body["grammar"].startswith('root ::= "NONE" | s') for body in held)    # po: one reading
+    assert all(body["messages"][0]["content"] == ex.VALUE_SYSTEM for body in free) and all(
+        body["messages"][0]["content"] == ex.HELD_SYSTEM for body in held)
+    assert len(held) == 4 and all(body["response_format"]["json_schema"]["name"] == ex.HELD_SCHEMA_NAME
+                                  for body in held)    # po: one reading
     text = ex.render(list(rows.values()))
     assert 'total   1250.0\n            "The total due is $1,250.00, payable by March 3, 2026." (invoice.txt, sentence 2)' in text
     assert "po      NOT STATED: no sentence shown states it." in text
-    assert 'weight  NOT TAKEN: the words picked hold no number ("dock office")' in text
+    assert "weight  NOT STATED: no sentence shown states it." in text
 
 
 def test_a_reply_outside_the_grammar_is_never_shown(tmp_path):

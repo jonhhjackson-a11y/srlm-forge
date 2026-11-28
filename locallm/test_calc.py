@@ -112,11 +112,16 @@ def test_the_question_is_reasoned_once_in_prose_then_worked_under_the_grammar_an
 
     def post(url, body):
         seen.append(body)
-        return {"choices": [{"message": {"content": [REASONED, WRONG, ALSO_RIGHT, "answer = 18\n"][len(seen) - 1]}}]}
+        reply = [REASONED, WRONG, ALSO_RIGHT, "answer = 18\n"][len(seen) - 1]
+        if "response_format" in body:
+            reply = json.dumps({"program": reply})
+        return {"choices": [{"message": {"content": reply}}]}
     r = calc.calc("h:1", EGGS, 3, post=post)
-    # the prose answer first, free, with the measured prompt; then three workings under the grammar, none shown the prose
-    assert "grammar" not in seen[0] and seen[0]["messages"][0]["content"] == calc.REASON_SYSTEM and seen[0]["temperature"] == 0
-    assert [b["temperature"] for b in seen[1:]] == [0.0, calc.TEMPERATURE, calc.TEMPERATURE] and all(b["grammar"] == calc.GRAMMAR for b in seen[1:])
+    # the prose answer first, free; then three independent workings in a JSON-schema response
+    assert "response_format" not in seen[0] and seen[0]["messages"][0]["content"] == calc.REASON_SYSTEM and seen[0]["temperature"] == 0
+    assert [b["temperature"] for b in seen[1:]] == [0.0, calc.TEMPERATURE, calc.TEMPERATURE]
+    assert all(b["response_format"] == calc.WORKING_RESPONSE_FORMAT for b in seen[1:])
+    assert all(b["messages"][0]["content"] == calc.WORKING_SYSTEM for b in seen[1:])
     assert all(b["messages"][-1]["content"] == EGGS for b in seen)
     assert r["answer"] == 18 and r["agree"] == 2 and r["question"] == EGGS
     text = calc.render(r)

@@ -1,26 +1,22 @@
 """extract_docs.py: fields out of a person's own files, each value a run of words copied from one of their
-sentences, or left empty (2026-10-05).
+sentences, or left empty.
 
     python3 locallm/extract_docs.py --host 127.0.0.1:8712 --field "total(number): the amount due" \
         --field "due(date): when payment is due" FILE [FILE ...] [--json OUT.json]
 
 `dawnr extract` is this.
 
-Models that fill a JSON schema are held to the schema's shape by the decoder (llama.cpp turns a JSON Schema into a
-grammar); the string inside a field can still be anything. LangExtract (github.com/google/langextract) maps each
-extraction back to its place in the source after decoding and marks the ones it cannot place, for the caller to
-drop. Here the value cannot be written unless it is in the source: the reply is held, by a grammar built for the
-passages (llama-server's `grammar` field, as locallm/rag_cite.py holds a quote to a whole sentence after GopherCite,
-arXiv:2203.11147), to `NONE` or `S<n>: <a contiguous run of sentence n's own words>`. So every value shown is a
-span of one of the person's sentences, shown with that sentence and its file. A typed field (number, date) is
-offered only the runs that read as one, so it is of its type and in the source by construction, where a schema
-gives the type and nothing about the source. Research receipt f949bfc4e047.
+`dawnr extract` asks for a JSON Schema response selecting an eligible sentence label and a run of words. The schema
+limits labels to source sentences; code then checks that the words occur verbatim in that sentence, and that typed
+fields are valid numbers or dates from the sentence. Only verified spans are returned with the sentence and file.
+The older llama.cpp implementation used a grammar to constrain the entire span. Research receipt f949bfc4e047.
 
 What this does not check is that the span is the right one for the field: the sentence is printed beside the value
 so that a glance settles it, and how often the span is right, and how often a field that is not in the document is
 left empty, is measured on SQuAD 2.0 (arXiv:1806.03822; locallm/PREDICT-2026-10-05-extract.md).
 
-Measured the day it was written, and changed by it twice (X1 to X9 of that file; two samples of 300 answerable
+The measurements below are from the older grammar-based implementation, not the current provider-based JSON Schema
+path. Measured the day it was written, and changed by it twice (X1 to X9 of that file; two samples of 300 answerable
 and 300 unanswerable questions). Held to a run of a sentence's words, the model quoted the whole sentence where two
 words were the value: 165 and 154 of 300 answerable exact, against 227 and 235 when it wrote a short answer freely
 under a JSON Schema. So a text field is read twice. Once freely, under a schema, for the value. Once under the
@@ -55,6 +51,10 @@ NONE = "NONE"
 SYSTEM = ("You fill in one field from the numbered sentences of a document. Reply with the number of the sentence that "
           "states the field's value, then the exact words of that sentence that are the value and nothing more, like "
           "`S3: 4417`. If no sentence states it, reply " + NONE + ".")
+HELD_SYSTEM = ("Choose a numbered sentence that states the field and the exact words from it that give the value. "
+               "Return JSON with `sentence` set to its label (such as `S3`) and `words` set to the copied words. "
+               "If no sentence states it, set `sentence` to `NONE` and `words` to an empty string.")
+HELD_SCHEMA_NAME = "dawnr_source_span"
 # the free reading's prompt and schema, word for word what was measured as the `schema` arm (locallm/extract_eval.py)
 VALUE_SYSTEM = ("You answer a question from a passage. Reply with JSON: {\"answer\": the exact phrase from the passage "
                 "that answers the question, or null if the passage does not state the answer}.")
@@ -164,6 +164,30 @@ def messages(field: dict, sentences: list[str]) -> list[dict]:
             {"role": "user", "content": f"{body}\n\nField: {field['name']}: {field['description']}"}]
 
 
+def held_schema(sentences: list[str], kind: str) -> dict:
+    labels = []
+    for n, sentence in enumerate(sentences, 1):
+        eligible = pieces(sentence) if kind == "text" else typed_spans(kind, sentence)
+        if eligible:
+            labels.append(f"S{n}")
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": HELD_SCHEMA_NAME,
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "sentence": {"type": "string", "enum": [NONE, *labels]},
+                    "words": {"type": "string"},
+                },
+                "required": ["sentence", "words"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
 def value_messages(field: dict, sentences: list[str]) -> list[dict]:
     """The free reading's prompt: the sentences as one passage, and what the field is as the question."""
     return [{"role": "system", "content": VALUE_SYSTEM},
@@ -171,8 +195,7 @@ def value_messages(field: dict, sentences: list[str]) -> list[dict]:
 
 
 def parse(reply: str, sentences: list[str]) -> tuple[int, str] | None:
-    """(sentence number, the words) when the reply names a sentence and a run of words that is in it, else None.
-    The grammar already holds the reply to that; a server that ignored the grammar is caught here."""
+    """(sentence number, the words) when the reply names a sentence and a run of words that is in it, else None."""
     m = REPLY.match((reply or "").strip())
     if not m:
         return None
@@ -249,11 +272,32 @@ def candidates(sentences: list[dict], field: dict, whole: int = WHOLE, k: int = 
 
 
 def ask(host: str, field: dict, texts: list[str], post=rag_rgb._post) -> str:
-    g = grammar(texts, field["kind"])
-    if g.startswith(f'root ::= "{NONE}"\n'):                    # nothing of the field's kind anywhere: no model is asked
+    response_format = held_schema(texts, field["kind"])
+    labels = response_format["json_schema"]["schema"]["properties"]["sentence"]["enum"]
+    if labels == [NONE]:                                         # nothing of the field's kind: no model is asked
         return NONE
-    body = {"messages": messages(field, texts), "temperature": 0, "max_tokens": 120, "grammar": g}
-    return post(f"http://{host}/v1/chat/completions", body)["choices"][0]["message"]["content"] or ""
+    prompt = messages(field, texts)
+    prompt[0] = {"role": "system", "content": HELD_SYSTEM}
+    body = {"messages": prompt, "temperature": 0, "max_tokens": 120, "response_format": response_format}
+    reply = post(f"http://{host}/v1/chat/completions", body)["choices"][0]["message"]["content"] or ""
+    try:
+        result = json.loads(reply)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(result, dict) or set(result) != {"sentence", "words"}:
+        return ""
+    label, words = result["sentence"], result["words"]
+    if label == NONE:
+        return NONE if words == "" else ""
+    if not isinstance(label, str) or not isinstance(words, str) or label not in labels:
+        return ""
+    n = int(label[1:])
+    words = words.strip()
+    if not words or words not in texts[n - 1]:
+        return ""
+    if field["kind"] != "text" and words not in typed_spans(field["kind"], texts[n - 1]):
+        return ""
+    return f"S{n}: {words}"
 
 
 def ask_value(host: str, field: dict, texts: list[str], post=rag_rgb._post) -> str | None:
@@ -285,7 +329,7 @@ def stated_in(value: str, sentence: str) -> bool:
 
 def held(value: str | None, named: tuple[int, str] | None, texts: list[str]) -> tuple[int, str] | str:
     """The rule for a text field, given its two readings: (sentence number, the value's words), or why the value is
-    not taken. `value` is the free reading; `named` is the grammar-held reading, of which only the sentence is used."""
+    not taken. `value` is the free reading; `named` is the source-span reading, of which only the sentence is used."""
     if value is None:
         return "no sentence shown states it"
     holders = [n for n, s in enumerate(texts, 1) if stated_in(value, s)]
@@ -300,7 +344,7 @@ def held(value: str | None, named: tuple[int, str] | None, texts: list[str]) -> 
 
 def extract(host: str, fields: list[dict], sentences: list[dict], post=rag_rgb._post) -> list[dict]:
     """One row a field: {"name", "kind", "value", "words", "sentence", "file", "n"} or {"name", "kind", "value": None, "why"}.
-    Every text field's free reading is asked first and the grammar-held readings after, so that the server, which
+    Every text field's free reading is asked first and the source-span readings after, so that the server, which
     keeps the prompt it last read, reads the document once for each kind of reading and not once a field."""
     shown = [candidates(sentences, field) for field in fields]
     texts = [[s["text"] for s in ss] for ss in shown]
@@ -343,7 +387,7 @@ def render(rows: list[dict]) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--host", required=True, help="host:port of a llama-server holding the base model")
+    ap.add_argument("--host", required=True, help="host:port of an OpenAI-compatible chat-completions endpoint")
     ap.add_argument("--field", action="append", default=[], required=True,
                     help="`name: what it is`, `name(number): ...` or `name(date): ...`; repeat")
     ap.add_argument("--json", type=Path, help="write the rows here as JSON")

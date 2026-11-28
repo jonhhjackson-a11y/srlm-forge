@@ -334,7 +334,7 @@ def ask_model(host: str, tools: list, messages: list[dict], post=rag_rgb._post, 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--host", required=True, help="host:port of a llama-server holding the base model")
+    ap.add_argument("--host", required=True, help="host:port of an OpenAI-compatible chat-completions endpoint")
     ap.add_argument("--tools", required=True, type=Path, help="a JSON file: the list of tools, in OpenAI's shape")
     ap.add_argument("--any-enum", action="store_true", help="release a choice among a parameter's enum that nobody made")
     ap.add_argument("--json", type=Path, help="write the verdict here as JSON")
