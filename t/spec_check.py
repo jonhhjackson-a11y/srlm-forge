@@ -456,12 +456,12 @@ _LARGER_KEEP = ("status", "draws", "outside_requires", "unjudged_draws", "comple
                 "weak_witness", "cross_witness")
 
 
-def larger_inputs(task: dict, entry: dict, seed, n: int = LARGER_DRAWS, oracle=None) -> dict:
+def larger_inputs(task: dict, entry: dict, seed, n: int = LARGER_DRAWS, oracle=None, drawer=None, *, evidence=None) -> dict:
     """The check on `n` inputs larger than the examples, from a generator of its own (seeded by `seed`), so asking
     for it moves no other draw. What a verdict stores under "larger"."""
     try:
         r = check_task(task, entry, n, random.Random(f"larger:{seed}"), oracle=oracle,
-                       drawer=beyond_drawer(len(task["params"])))
+                       drawer=drawer or beyond_drawer(len(task["params"])), evidence=evidence)
     except Exception as error:
         # Keep a failed probe local to the larger population so the ordinary evidence survives.
         return {"status": f"not measured ({type(error).__name__})"}
@@ -907,20 +907,20 @@ def tested_reference(task: dict, entry: dict, oracle=None, tests_passed=None):
     return oracle, reference_tests(oracle, entry, task)
 
 
-def comparison(task: dict, entry: dict, n: int, rnd: random.Random, *, oracle=None, tests_passed=None) -> dict:
+def comparison(task: dict, entry: dict, n: int, rnd: random.Random, *, oracle=None, tests_passed=None, evidence=None) -> dict:
     """Collect the independent evidence used for admission, including failures at supplied examples."""
     points = check_points(task, entry)
-    evidence = dict(points, points_total=len(entry.get("points", [])), **exploit(task, entry))
+    result = dict(points, points_total=len(entry.get("points", [])), **exploit(task, entry))
     if oracle is None:
-        evidence["reference_input"] = reference_input(entry)
+        result["reference_input"] = reference_input(entry)
     oracle, tested = tested_reference(task, entry, oracle, tests_passed)
-    evidence["reference_tests"] = tested
+    result["reference_tests"] = tested
     if tested != "pass":
-        return dict(evidence, status=tested)
-    return dict(evidence, **check_task(task, entry, n, rnd, oracle=oracle))
+        return dict(result, status=tested)
+    return dict(result, **check_task(task, entry, n, rnd, oracle=oracle, evidence=evidence))
 
 
-def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None, drawer=None) -> dict:
+def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None, drawer=None, *, evidence=None) -> dict:
     """One task against its problem's solution: how many draws agreed, and the first that did not.
 
     `oracle`, when given, is called in place of the problem's reference solution, with the same
@@ -936,6 +936,9 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         return {"status": "no reference"}
     if not entry.get("points"):
         return {"status": "no examples extracted"}
+    if evidence is not None:
+        draw_one = evidence.drawer(draw_one)
+        fn = evidence.oracle(fn)
     kinds = [k for k, _v in entry["points"][0]["args"]]
     if len(kinds) != len(task["params"]):
         return {"status": "arity differs from the problem"}

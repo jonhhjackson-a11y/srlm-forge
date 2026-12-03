@@ -4,7 +4,7 @@
     python3 t/verify_panel.py --student HOST:PORT --run DIR [--student-name NAME] [--reference] [--max-new 1024]
         [--whole 5] [--specs 3] [--answers 3] [--jobs 2] [--kernels dafny] [--ids 106,206]
 
-Why it exists. A panel run that keeps only its totals (how many functions were proved, how many refused and for
+Why it exists. A panel run that keeps only its totals (how many proved t programs matched the tested Python, how many refused and for
 which reason) cannot say which function stopped where, or whether a refusal came from the model's specification, the
 proof, or `t` itself. This driver writes a record per function so that a run leaves what it found.
 
@@ -15,7 +15,7 @@ the Python file, its words are the docstring and its tests are the examples. Eve
 The run folder holds `run.json` (what was asked, of which model, at which commit, and the totals when the run
 ends) and one `ID.json` per function:
 
-  verified, route, why     whether a proved twin was found, by which route, and if not, the reason verify gives
+  verified, route, why     whether a proved t program matched the Python on the compared inputs, the route, or the refusal reason
   twin                     the proved twin as verify shows it: the program, its specification, the provers' cells,
                            what it was held to, and its Python when the hand-back writes one
   stages                   one entry per refusal line, in order (a function whose check raised ends with one for
@@ -156,7 +156,8 @@ def one(problem: dict, student, prover, settings: dict) -> dict:
 
 def summary(records: list[dict]) -> dict:
     refused = [x for x in records if not x["verified"] and not x.get("error")]
-    return {"functions": len(records), "verified": sum(1 for x in records if x["verified"]), "refused": len(refused),
+    return {"functions": len(records), "verified": sum(1 for x in records if x["verified"]),
+            "verified subject": "t programs with a tested Python match", "refused": len(refused),
             "errors": sum(1 for x in records if x.get("error")),
             "stopped at": dict(sorted(Counter(x["stopped at"] for x in refused).items(),
                                       key=lambda kv: verify_py.STAGES.index(kv[0]) if kv[0] in verify_py.STAGES else 99))}
@@ -188,7 +189,7 @@ def run(problems_: list[dict], run_dir: Path, student, prover=gate.prove, settin
         _write(path, rec)
         records.append(rec)
         say(f"verify_panel: {n} of {len(problems_)}: {problem['id']} {problem['fn']}: "
-            + ("VERIFIED" if rec["verified"] else f"stopped at {rec['stopped at']}") + f" ({rec.get('seconds')} s)")
+            + (rec["twin"]["verdict"] if rec["verified"] else f"stopped at {rec['stopped at']}") + f" ({rec.get('seconds')} s)")
     done = summary(records)
     _write(run_dir / MANIFEST, dict(manifest, done=done, ended=_now()))
     return done

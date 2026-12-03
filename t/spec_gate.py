@@ -142,7 +142,7 @@ def reason(result: dict) -> str:
     return reasons.get(refusal, refusal).replace("the solution's answer", "the Python's answer")
 
 
-def judge(task: dict, entry: dict, code: str | None, seed: int = 1, n: int = DRAWS, beyond: int = BEYOND_DRAWS) -> dict:
+def judge(task: dict, entry: dict, code: str | None, seed: int = 1, n: int = DRAWS, beyond: int = BEYOND_DRAWS, evidence=None) -> dict:
     """One answer: {"passes", "why", the check's result, the reported scores}. `code` is the
     model's own Python for the question, or None. The sandbox checks its supplied assertions.
     A specification that passes is then held to the same demands on `beyond` larger inputs (0: not asked)."""
@@ -154,9 +154,10 @@ def judge(task: dict, entry: dict, code: str | None, seed: int = 1, n: int = DRA
         tested = py_sandbox.run_tests(code, asserts).get("all_pass") is True if asserts else None
         session, oracle = _session(code, entry)
         with session:
-            result = spec_check.comparison(task, entry, n, random.Random(seed), oracle=oracle, tests_passed=tested)
+            result = spec_check.comparison(task, entry, n, random.Random(seed), oracle=oracle, tests_passed=tested,
+                                           evidence=evidence)
             if beyond and passes(result):
-                result["larger"] = spec_check.larger_inputs(task, entry, seed, beyond, oracle)
+                result["larger"] = spec_check.larger_inputs(task, entry, seed, beyond, oracle, evidence=evidence)
     except py_sandbox.LoadError as e:
         return dict(out, passes=False, why=f"the Python does not load: {e}"[:160])
     except Exception as e:

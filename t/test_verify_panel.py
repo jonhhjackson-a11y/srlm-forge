@@ -48,12 +48,15 @@ def proving(tasks, jobs):
 def test_a_panel_run_leaves_one_record_per_function_in_the_folder_it_is_given(tmp_path):
     run = tmp_path / "verify-run"
     model = student(BODY)
+    messages = []
     summary = verify_panel.run(PROBLEMS, run, model, prover=proving, settings={"whole": 1, "specs": 1, "answers": 1},
-                               about={"model": "a test double"})
+                               about={"model": "a test double"}, say=messages.append)
     assert sorted(p.name for p in run.iterdir()) == ["7.json", "8.json", "9.json", "run.json"]
     proved = json.loads((run / "7.json").read_text())
     assert proved["id"] == 7 and proved["fn"] == "double" and proved["verified"] and proved["route"] == "answers"
     assert "task double(n: int) returns (r: int)" in proved["twin"]["program"] and proved["twin"]["provers"] == sorted(ALL)
+    assert proved["twin"]["verdict"] in messages[0]
+    assert f"Python `double` matched it on {proved['twin']['same as yours on']} compared inputs" in messages[0]
     assert proved["stages"] == [] and proved["asked"] == {"answers": 1}
     # the inputs: the problem's own tests as the examples, and the draws the function was held to
     inputs = proved["inputs"]
@@ -78,6 +81,7 @@ def test_a_panel_run_leaves_one_record_per_function_in_the_folder_it_is_given(tm
     assert manifest["about"] == {"model": "a test double"} and manifest["ids"] == [7, 8, 9]
     assert manifest["settings"] == {"whole": 1, "specs": 1, "answers": 1}
     assert manifest["done"] == summary == {"functions": 3, "verified": 1, "refused": 2, "errors": 0,
+                                           "verified subject": "t programs with a tested Python match",
                                            "stopped at": {"entry": 1, "reply": 1}}
 
 

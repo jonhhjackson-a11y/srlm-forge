@@ -150,7 +150,7 @@ def candidates(replies: list[str], entry: dict) -> tuple[list[dict], list[str]]:
     return kept, refused
 
 
-def python_of(task: dict, entry: dict) -> dict:
+def python_of(task: dict, entry: dict, compare=None) -> dict:
     """The shown answer as a Python function under the question's own name: {"source", "inputs"} when the
     translation answers every input tried as the `t` program does, else {"source": None, "why"}. What was proved is
     the `t` program; a translation that was not checked against it is never shown, and a fault in the translator
@@ -163,13 +163,14 @@ def python_of(task: dict, entry: dict) -> dict:
     except Exception as error:                                  # noqa: BLE001
         return {"source": None, "why": f"the translation failed ({type(error).__name__})"}
     try:
-        report = to_python.check(task, source, fn, tests)
+        report = (compare or to_python.check)(task, source, fn, tests)
     except Exception as error:                                  # noqa: BLE001
         return {"source": None, "why": f"the translation could not be run beside the proved program ({type(error).__name__})"}
     if not report.get("agrees"):
         return {"source": None, "inputs": report.get("inputs", 0),
                 "why": "its Python translation did not answer every input as the proved program does"}
-    return {"source": source, "function": fn, "inputs": report["inputs"], "refused": report.get("refused", 0)}
+    return {"source": source, "function": fn, "inputs": report["inputs"], "refused": report.get("refused", 0),
+            **({"probes": report["probes"]} if "probes" in report else {})}
 
 
 class ProverTimeout(Exception):

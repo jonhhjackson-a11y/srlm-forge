@@ -103,17 +103,22 @@ def test_a_function_that_fails_the_persons_own_example_is_said_before_any_model_
 
 @needs_sandbox
 def test_a_specification_then_a_body_that_answers_as_the_function_does_and_is_proved_is_shown():
-    entry, _ = verify_py.entry_for(function(), ["assert double(3) == 6", "assert double(0) == 0"])
+    f = function(DOUBLE + "def _spare(): return 0x1" + "0" * 4300 + "\n", "double")
+    entry, _ = verify_py.entry_for(f, ["assert double(3) == 6", "assert double(0) == 0"])
     model = student(SPEC, BODY)
-    r = verify_py.by_specification(entry, function(), model, specs=1, answers=1, prover=prover(lambda task: dict(ALL, lean="timeout / refuted")))
+    r = verify_py.by_specification(entry, f, model, specs=1, answers=1, prover=prover(lambda task: dict(ALL, lean="timeout / refuted")))
     s = r["shown"]
     assert s["proved by"] == 6 and s["undecided"] == ["lean"] and s["specification"] == ["ensures r == 2 * n"]
     assert s["same as yours on"] >= 10 and s["behind the specification"]["mutated outputs rejected"] == 1.0
     # the model was shown the function both times: first for the specification, then for the body
     assert all("def double(n: int) -> int:" in conversation[-1]["content"] for conversation in model.asked) and len(model.asked) == 2
     text = verify_py.render(r)
-    assert text.startswith("VERIFIED: a proved twin of `double`: proved by 6 of 7 provers")
-    assert "tested on the inputs counted here, not proved" in text
+    assert s["seeding"]["skipped literals"] == {"integer digit limit": 1}
+    assert "Python comparison skipped literals: 1 (integer digit limit)." in text
+    headline = text.splitlines()[0]
+    assert "t program proved by 6 of 7 provers" in headline
+    assert f"Python `double` matched it on {s['same as yours on']} compared inputs" in headline
+    assert "proved twin of `double`" not in text and "Python `double` proved" not in text
 
 
 @needs_sandbox
@@ -123,7 +128,7 @@ def test_a_specification_false_at_the_functions_own_answers_never_reaches_a_body
     r = verify_py.by_specification(entry, function(), model, specs=2, answers=1, prover=prover(lambda task: ALL))
     assert r["shown"] is None and len(model.asked) == 2 and r["bodies asked"] == 0
     assert r["why"].startswith("no specification the model wrote holds at your function's answers")
-    assert verify_py.render(r).startswith("NOT VERIFIED: no specification the model wrote holds")
+    assert verify_py.render(r).startswith("NO MATCH SHOWN: no specification the model wrote holds")
     assert "specification 1: `r == 2 * n + 1` is false at your function's own answer `double(3) == 6`" in r["refused"]
     assert any(x.startswith("specification 2: `r >= n or r < n` says too little: it accepts 100% of the wrong results") for x in r["refused"])
 
@@ -182,7 +187,17 @@ def test_the_command_writes_the_twin_its_python_and_a_certificate_that_replays(t
     report = certificate.check(c, prover=prover(lambda task: ALL))
     assert report["verdict"] == certificate.REPRODUCED, report
     original = next(s for s in report["steps"] if s["what"] == "original")
-    assert original["result"] == "ok" and "answers as the recorded function does" in original["detail"]
+    inputs = c["predicate"]["reference python compared inputs"]
+    assert c["predicate"]["proved"]["subject"] == "program.t"
+    assert f"Python `double` matched it on {inputs} compared inputs" in said
+    assert original["result"] == "ok" and f"matched the t program on {inputs} compared inputs" in original["detail"]
+    assert "the t program `double` meets" in certificate.render(report)
+    c["predicate"]["reference python compared inputs"] = inputs + 1
+    assert certificate.check(c, prover=prover(lambda task: ALL))["verdict"] == certificate.FAILED
+    del c["predicate"]["reference python compared inputs"]
+    del c["predicate"]["proved"]["subject"]
+    assert certificate.check(c, prover=prover(lambda task: ALL))["verdict"] == certificate.FAILED
+    c["predicate"]["reference python compared inputs"] = inputs
     # the same certificate with another function recorded is not this twin's
     c["predicate"]["reference python"] = DOUBLE.replace("2 * n", "2 * n + (n == 5)")
     c["subject"] = [{"name": n, "digest": {"sha256": certificate.digest(x)}} for n, x in certificate._artifacts(c["predicate"])]
@@ -204,7 +219,8 @@ def test_whole_answers_are_tried_first_and_the_function_is_the_oracle_without_be
     assert all("Twice the number." in c[-1]["content"] and "return 2 * n" not in c[-1]["content"] for c in model.asked)
     assert any(x.startswith("answer 1: fails") for x in r["refused"]) and any(x.startswith("answer 2: `r >= n or r < n`") for x in r["refused"])
     text = verify_py.render(r)
-    assert text.startswith("VERIFIED: a proved twin of `double`")
+    assert text.startswith("MATCH: " + s["verdict"])
+    assert f"Python `double` matched it on {s['same as yours on']} compared inputs" in s["verdict"]
     # a one-line function is its specification written again, and the person is told what the answer then rests on
     assert "What the proof is of: the program has no loop and the specification gives its result as a formula or by cases." in text
     assert "what this answer rests on is the specification, which was held to your own function's answers" in text
@@ -313,3 +329,73 @@ def test_examples_taken_from_a_function_of_tuples_are_written_with_tuples():
                       "    return [x for r in rows for x in r] + [sep[1]]\n")
     assert verify_py.drawn_tests(nested)[0] == "assert flat(((1, 2), (3, 4)), ('ab', 0)) == [1, 2, 3, 4, 0]"
 
+
+
+@needs_sandbox
+@pytest.mark.parametrize("reply, status", [(BODY, 0), ("no answer", 1)], ids=["match", "no-match"])
+def test_install_workflow_accepts_the_verdict_the_command_prints(reply, status, tmp_path, monkeypatch, capsys):
+    import shlex
+    import subprocess
+
+    source = tmp_path / "double.py"
+    source.write_text(DOUBLE)
+    verify = verify_py.verify
+    monkeypatch.setattr(verify_py, "verify", lambda entry, f, model, *args, **kw:
+                        verify(entry, f, student(reply), 1, 1, prover=prover(lambda task: ALL), whole=1))
+    monkeypatch.setattr(verify_py.python_beside, "api_decode", lambda *a, **k: None)
+    assert verify_py.main(["--student", "offline", "--file", str(source)]) == status
+    output = capsys.readouterr().out
+    (tmp_path / "verify.txt").write_text(output)
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/install-smoke.yml"
+    matcher, = [line[line.index("grep "):] for line in workflow.read_text().splitlines()
+                if "grep " in line and "verify.txt" in line]
+    assert subprocess.run(shlex.split(matcher), cwd=tmp_path).returncode == 0, output
+
+
+@needs_sandbox
+@pytest.mark.parametrize("condition", ['__name__ == "__main__"', '"__main__" == __name__'])
+def test_module_guard_uses_the_name_bound_by_both_sandbox_runners(condition):
+    code = ('def pick(n): return __name__\n' + f'if {condition}:\n pick = None\n'
+            'else:\n settings = 3\n')
+    assert py_sandbox.run_tests(code, ['assert pick(0) == "solution"'])["all_pass"]
+    with py_sandbox.Session(code, "pick") as session:
+        assert session.call([0]) == "solution"
+    assert verify_py.read_function(code)["fn"] == "pick"
+
+
+@needs_sandbox
+def test_comparison_calls_the_binding_the_module_installs():
+    src = "def double(n): return 2 * n\ndef other(n): return n\ndouble = other"
+    f = verify_py.read_function(src, "double")
+    assert "return 2 * n" in f["shown"]
+    assert py_sandbox.run_tests(src, ["assert double(3) == 3"])["all_pass"]
+
+
+def test_passive_statements_and_dead_suites_preserve_the_module_binding():
+    code = ("if False: __name__ = '__main__'\ndef pick(n): return n\n"
+            "global unused\nunused: int\nwhile False: pick = None\nfor unused in (): pick = None\nassert True\nif True:\n if __name__ == '__main__': pick = None\n")
+    assert verify_py.read_function(code, "pick")["fn"] == "pick"
+
+
+@needs_sandbox
+@pytest.mark.parametrize("code, signature, result, tests", [
+    ("def pick(x): return (0,) if isinstance(x, tuple) else [0]", "x: seq", "[0]",
+     ["assert pick([0]) == [0]", "assert pick((0,)) == (0,)"]),
+    ("def pick(x): return chr(0xd800)", "x: int", "55296", [r"assert pick(0) == '\ud800'"]),
+], ids=["list-and-tuple", "surrogate"])
+def test_verify_writes_and_replays_the_examples_it_matched(tmp_path, monkeypatch, capsys, code, signature, result, tests):
+    source = tmp_path / "pick.py"
+    source.write_text(code, encoding="utf-8")
+    out = tmp_path / "certificate.json"
+    returns = "seq" if result == "[0]" else "int"
+    program = f"t 1\ntask pick({signature}) returns (r: {returns})\n  ensures r == {result}\n{{\n r := {result};\n}}\n"
+    model = student("```t\n" + program + "```")
+    monkeypatch.setattr(verify_py.python_beside, "api_decode", lambda *a, **kw: model)
+    verify = verify_py.verify
+    monkeypatch.setattr(verify_py, "verify", lambda *a, **kw: verify(*a, **kw, prover=prover(lambda task: ALL)))
+    args = [arg for line in tests for arg in ("--test", line)]
+    assert verify_py.main(["--student", "unused:1", "--file", str(source), "--certificate", str(out), *args]) == 0
+    assert "MATCH:" in capsys.readouterr().out
+    statement = json.loads(out.read_text(encoding="utf-8"))
+    replay = certificate.check(statement, prover=prover(lambda task: ALL))
+    assert replay["verdict"] == certificate.REPRODUCED, [s for s in replay["steps"] if s["result"] == certificate.BAD]

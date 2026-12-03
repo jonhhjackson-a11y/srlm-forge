@@ -72,7 +72,7 @@
   </section>
 
   <section id="verify">
-    <p>Paste a Python function you already have. dawnr runs it in a sandbox to see what it does, and shows a proved twin with the specification it meets, or says why not.</p>
+    <p>Paste a Python function you already have. dawnr shows the proved t program, its specification, and how many compared inputs your Python matched, or explains why it stopped.</p>
     <label for="verify-p">Your function <small>annotate the parameters (int, bool, str, list[int], list[str], list[list[int]]) or give examples below</small></label>
     <textarea id="verify-p" style="min-height:150px" placeholder="def largest(xs: list[int]) -> int:&#10;    best = xs[0]&#10;    for x in xs[1:]:&#10;        if x > best:&#10;            best = x&#10;    return best"></textarea>
     <label for="verify-t">Examples <small>optional</small></label>
@@ -143,7 +143,7 @@
 "use strict";
 const TABS = [["ask", "Ask for a function"], ["verify", "Check a function I have"], ["prove", "Prove a specification"],
               ["files", "From my files"], ["calc", "Numbers"], ["check", "Replay a certificate"]];
-const GO = /^(SHOWN|PROVED|VERIFIED|ANSWER|REPRODUCED)\b/, STOP = /^(FAILED)\b/;
+const GO = /^(MATCH|SHOWN|PROVED|VERIFIED|ANSWER|REPRODUCED)\b/, STOP = /^(FAILED)\b/;
 const $ = id => document.getElementById(id);
 let token = (location.hash.match(/token=([A-Za-z0-9_-]+)/) || [])[1] || sessionStorage.getItem("dawnr-token") || "";
 if (token) { sessionStorage.setItem("dawnr-token", token); history.replaceState(null, "", location.pathname); }
