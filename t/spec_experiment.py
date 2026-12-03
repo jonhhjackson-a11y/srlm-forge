@@ -1039,7 +1039,7 @@ LOCK_NAME = ".generate.lock"
 def write_record(path: Path, record: dict) -> None:
     """Write one raw record whole: a reader sees the old file or the new one, never a cut."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(typed_values.dumps(record, indent=1), encoding="utf-8")
+    tmp.write_text(json.dumps(record, indent=1), encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -1357,13 +1357,21 @@ def bind_point(task: dict, point: dict) -> tuple[dict | None, dict | None]:
         try:
             env[p["name"]] = argument_value(kind, val, ty, dts, i in point.get("char_args", ()))
         except typed_values.Unreadable as why:
-            return None, {"verdict": "type", "reason": "input has no t value",
-                          "why": f"{p['name']} is {_type_words(ty)}, test passes {kind} ({why})"}
+            detail = f"{p['name']} is {ty}, test passes {kind}"
+            if typed_values.is_typed(kind):
+                label = typed_values.words(typed_values.type_of_kind(kind))
+                detail = f"{p['name']} is {_type_words(ty)}, test passes {label} ({why})"
+            return None, {"verdict": "type", "reason": "input has no t value", "why": detail}
     try:
         expected_value(task, point)
     except typed_values.Unreadable as why:
-        return None, {"verdict": "type", "reason": "reference result has no t value",
-                      "why": f"the result is {_type_words(task['returns'][0]['type'])}: {why}"}
+        ty = _type_words(task["returns"][0]["type"])
+        kind = point["expected"][0]
+        detail = f"the result is {ty}: {why}"
+        if typed_values.is_typed(kind):
+            label = typed_values.words(typed_values.type_of_kind(kind))
+            detail = f"the result is {ty}, the test expects {label} ({why})"
+        return None, {"verdict": "type", "reason": "reference result has no t value", "why": detail}
     return env, None
 
 
@@ -1389,9 +1397,8 @@ def result_value(task, value, *, runtime=False):
     return read(value, task["returns"][0]["type"], typed_values.datatypes_of(task))
 
 
-def run_point(task: dict, point: dict) -> dict:
-    """One assertion against the task: {"verdict": pass|fail|requires-excluded|
-    undefined|budget|arity|type, ...}. Arguments map positionally."""
+def evaluate_point(task: dict, point: dict) -> dict:
+    """Compare one assertion and retain interpreter values for callers that inspect the result."""
     env, refusal = bind_point(task, point)
     if refusal is not None:
         return refusal
@@ -1425,6 +1432,19 @@ def run_point(task: dict, point: dict) -> dict:
     return {"verdict": "pass" if ok else "fail", "got": got, "expected": expected}
 
 
+def run_point(task: dict, point: dict) -> dict:
+    """Report the typed comparison using the grading file's JSON representation."""
+    result = evaluate_point(task, point)
+    result.pop("reason", None)
+    if "got" in result:
+        result["got"] = interp._j(result["got"])
+        kind, expected = point["expected"]
+        if typed_values.is_typed(kind) or point.get("char_expected"):
+            expected = interp._j(result["expected"])
+        result["expected"] = expected
+    return result
+
+
 def cmd_tests(args) -> int:
     d = outdir(args.model)
     P = pool(args.pool)
@@ -1447,8 +1467,8 @@ def cmd_tests(args) -> int:
             overall = "requires-excluded"
         else:
             overall = "undefined"
-        results[tid_s] = {"name": e["name"], "overall": overall, "points": pts}
-    (d / "tests.json").write_text(typed_values.dumps(results, indent=1), encoding="utf-8")
+        results[tid] = {"name": e["name"], "overall": overall, "points": pts}
+    (d / "tests.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
     tally = {}
     for r in results.values():
         tally[r["overall"]] = tally.get(r["overall"], 0) + 1

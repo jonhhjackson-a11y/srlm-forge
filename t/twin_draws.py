@@ -39,6 +39,7 @@ counts and the first differing input, so a clearance on one input among many is 
 from __future__ import annotations
 
 import sys
+import copy
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -73,7 +74,9 @@ MAX_CODE_POINT = 0x10FFFF
 
 def answer_form(value):
     """Keep a snapshot of the Python literal for a later comparison at the task's type."""
-    return typed_values.loads(typed_values.dumps(value))
+    if isinstance(value, (tuple, list)):
+        return tuple(answer_form(item) for item in value)
+    return copy.deepcopy(value)
 
 
 def read_answer(form, task):
@@ -102,7 +105,7 @@ def program_answer(task: dict, kinds: list, args: list, point: dict) -> tuple:
     sequence, the interpreter's budget and a crash are its own verdicts; an arithmetic or memory error the
     interpreter does not name is a crash too. The example supplies the character marks for the drawn call."""
     try:
-        result = se.run_point(task, dict(point, args=list(zip(kinds, args))))
+        result = se.evaluate_point(task, dict(point, args=list(zip(kinds, args))))
     except (ArithmeticError, MemoryError) as error:
         return (f"crash: {type(error).__name__}",)
     if result["verdict"] in ("pass", "fail"):
@@ -160,8 +163,8 @@ def draw_check(task: dict, tid: int, entry: dict, reference_runner: bd.Runner, n
             continue
         check["differed"] += 1
         if "witness" not in check:
-            check["witness"] = {"input": list(args), "program": mine[1],
-                                "reference": theirs[1]}
+            check["witness"] = {"input": bd._brief(list(args)), "program": bd._brief(mine[1]),
+                                "reference": bd._brief(theirs[1])}
     if check["differed"]:
         fraction = check["differed"] / check["answered_by_both"]
         check["differ_fraction"] = round(fraction, 4)

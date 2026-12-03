@@ -50,7 +50,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import answer as gate                                           # noqa: E402
-import typed_values
 import heldout_audit                                            # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import spec_gate                                                # noqa: E402
@@ -121,8 +120,8 @@ def record(problem: dict, function: dict | None, entry: dict | None, drawn: bool
 
 def _write(path: Path, value: dict) -> None:
     """Write `value` as JSON the way spec_experiment writes a raw record: the whole file at once, so a run stopped
-    mid-write leaves no half-written record. Typed witnesses keep their evidence-file encoding."""
-    se.write_record(path, value)
+    mid-write leaves no half-written record. A value JSON cannot represent is written as its text."""
+    se.write_record(path, json.loads(json.dumps(value, default=str)))
 
 
 def _commit() -> str | None:
@@ -183,7 +182,7 @@ def run(problems_: list[dict], run_dir: Path, student, prover=gate.prove, settin
     for n, problem in enumerate(problems_, 1):
         path = run_dir / f"{problem['id']}.json"
         if path.exists():
-            records.append(typed_values.loads(path.read_text(encoding="utf-8")))
+            records.append(json.loads(path.read_text(encoding="utf-8")))
             continue
         rec = one(problem, student, prover, settings)
         _write(path, rec)

@@ -41,7 +41,6 @@ import fuzz_lower                                               # noqa: E402
 import harness                                                  # noqa: E402
 import loop_dataset                                             # noqa: E402
 import py_sandbox                                               # noqa: E402
-import typed_values
 import spec_experiment as se                                    # noqa: E402
 import spec_first_rows                                          # noqa: E402
 import spec_given                                               # noqa: E402
@@ -365,7 +364,7 @@ def proof_witnesses(reply: str, spec: dict, entry: dict, why: str) -> list[str]:
                 continue
             call, _like = spec_quality.call_text(entry, point)
             if r.get("verdict") == "fail":
-                out.append(f"the test `{call}` fails: the task returns {typed_values.dumps(r.get('got'))}"[:240])
+                out.append(f"the test `{call}` fails: the task returns {json.dumps(r.get('got'))}"[:240])
             else:
                 out.append(f"the test `{call}` is {r.get('verdict')}: {r.get('why', '')}".rstrip(": ")[:240])
             if len(out) == 2:
@@ -627,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
         (d / "python.jsonl").write_text("".join(
             json.dumps({"task_id": int(t), "code": python[t], "attempt": python_counts.get(t, {}).get("python")}) + "\n"
             for t in ids if t in python), encoding="utf-8")
-    (d / "scored-specs.jsonl").write_text("".join(typed_values.dumps(r) + "\n" for r in all_scored), encoding="utf-8")
+    (d / "scored-specs.jsonl").write_text("".join(json.dumps(r) + "\n" for r in all_scored), encoding="utf-8")
     (d / "kept-specs.jsonl").write_text("".join(
         json.dumps({"task_id": int(t), "tasks": [k["task"] for k in per[t]], "sources": [k["source"] for k in per[t]],
                     "scores": [k["scores"] for k in per[t]]}) + "\n" for t in with_spec), encoding="utf-8")

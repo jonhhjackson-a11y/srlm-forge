@@ -36,7 +36,6 @@ sys.path.insert(0, str(HERE))
 
 import loop_dataset                                             # noqa: E402
 import spec_experiment as se                                    # noqa: E402
-import typed_values
 import spec_first                                               # noqa: E402
 import spec_first_rows                                          # noqa: E402
 import spec_quality                                             # noqa: E402
@@ -47,14 +46,14 @@ def reference_witness(r: dict) -> list[str]:
     """Report a counterexample or a measured wrong-output acceptance rate. An empty list omits the trace."""
     status = r.get("status")
     if status == "disagrees" and "args" in r and "reference_said" in r:
-        return [f"on the input {typed_values.literal_text(r.get('args'))} the problem's solution answers {typed_values.literal_text(r.get('reference_said'))}, "
+        return [f"on the input {r.get('args')!r} the problem's solution answers {r.get('reference_said')!r}, "
                 f"and an ensures clause is false of that answer"[:240]]
     if status != "agrees":
         return []
     w = r.get("weak_witness") or r.get("cross_witness")
     if isinstance(w, dict) and {"args", "reference_said", "also_accepts"} <= w.keys():
-        return [f"on the input {typed_values.literal_text(w.get('args'))} the problem's solution answers {typed_values.literal_text(w.get('reference_said'))}, "
-                f"and the specification also accepts the wrong result {typed_values.literal_text(w.get('also_accepts'))}"[:240]]
+        return [f"on the input {w.get('args')!r} the problem's solution answers {w.get('reference_said')!r}, "
+                f"and the specification also accepts the wrong result {w.get('also_accepts')!r}"[:240]]
     for field, source in (("completeness", "near the right one"), ("cross_completeness", "from other inputs")):
         rejection = r.get(field)
         if isinstance(rejection, (int, float)) and 0 <= rejection < 1:
@@ -133,7 +132,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--report", type=Path, required=True)
     a = ap.parse_args(argv)
-    load = lambda p: [typed_values.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]  # noqa: E731
+    load = lambda p: [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]  # noqa: E731
     rows, report = build(load(a.scored), load(a.strict_kept), load(a.strict_dropped), se.pool(a.pool), a.max_per_problem)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")

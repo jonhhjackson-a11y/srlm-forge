@@ -47,6 +47,7 @@ import argparse
 import copy
 import functools
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -57,9 +58,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import answer as gate                                           # noqa: E402
-import typed_values
 import fuzz_lower                                               # noqa: E402
 import harness                                                  # noqa: E402
+import interp                                                   # noqa: E402
 import py_sandbox                                               # noqa: E402
 import score_levels                                             # noqa: E402
 import spec_check                                               # noqa: E402
@@ -166,7 +167,7 @@ def from_verify(r: dict, function: dict, **kw) -> dict | None:
 
 
 def write(path: Path, certificate: dict) -> None:
-    path.write_text(typed_values.dumps(certificate, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(certificate, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def _well_formed(program: str) -> tuple[dict | None, str]:
@@ -291,7 +292,7 @@ def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = Non
     except Exception:                                           # noqa: BLE001 -- the search is a quick refutation, not a gate
         witness = None
     if witness:
-        at = ", ".join(f"{k} = {typed_values.dumps(v)}" for k, v in witness.items() if not k.startswith("_"))
+        at = ", ".join(f"{k} = {json.dumps(interp._j(v))}" for k, v in witness.items() if not k.startswith("_"))
         step("counterexample", BAD, f"the program breaks its own specification at {at}")
     else:
         step("counterexample", OK, "none found")
@@ -405,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         raise SystemExit(f"check: no prover is called {unknown[0]}; the seven are {', '.join(spec_check.KERNELS)}")
     try:
-        certificate = typed_values.loads(a.file.read_text(encoding="utf-8"))
+        certificate = json.loads(a.file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         print(f"FAILED: {a.file} is not a readable certificate ({error}).")
         return 1
@@ -425,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
         report = check(certificate, prover=functools.partial(gate.prove, kernels=a.kernels) if a.kernels else None, jobs=a.jobs, spec=spec)
         print(render(report))
     if a.json:
-        a.json.write_text(typed_values.dumps(report, indent=1) + "\n", encoding="utf-8")
+        a.json.write_text(json.dumps(report, indent=1, default=str) + "\n", encoding="utf-8")
     return {REPRODUCED: 0, FAILED: 1}.get(report["verdict"], 2)
 
 

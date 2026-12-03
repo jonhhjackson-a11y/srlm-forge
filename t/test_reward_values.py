@@ -1,4 +1,4 @@
-"""Values crossing the reference, interpreter and evidence-file boundaries."""
+"""Declared results, private reward witnesses and public grading reports."""
 import json
 import random
 import tempfile
@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import answer
-import certificate
 import interp
 import pick_stopping_step
 import py_sandbox
@@ -71,9 +70,11 @@ class RewardValues(unittest.TestCase):
             report = root / "out"
             with patch.object(se, "OUT_ROOT", root), patch.object(se, "pool", return_value={1: entry}):
                 spec_gate.main(["one", "--python", str(root / "py"), "--json", str(report)])
-            row = tv.loads(report.read_text())["results"]["one/f"]
+            row = json.loads(report.read_text())["results"]["one/f"]
             self.assertTrue(row["passes"], row["why"])
-            self.assertEqual(row["agreement"]["domain_witness"]["args"], [set()])
+            self.assertNotIn("domain_witness", row["agreement"])
+            self.assertIn("JSON", row["agreement"]["domain_witness_omitted"])
+            self.assertEqual(row["domain_witness_omitted"], row["agreement"]["domain_witness_omitted"])
 
     def test_full_shape_is_checked_before_scoring(self):
         for ty, bad in (({"seq": "seq"}, [1]), ({"map": ["seq", "bool"]}, {(1,): 1}),
@@ -94,25 +95,24 @@ class RewardValues(unittest.TestCase):
         boxed = interp.Ctor("Box", "Wrap", (1,))
         self.assertEqual(tv.runtime_value(boxed, {"datatype": "Box"}, dts), boxed)
 
-    def test_crossings_preserve_runtime_and_literal_types(self):
+    def test_reward_cache_preserves_runtime_and_literal_types(self):
         values = [None, True, 7, 1 << 18000, "é", Fraction(-4, 7), -0.0, float("inf"),
                   {"$dawnr": ["tuple", [1]]}, {(1,): {3, 5}, "1": frozenset({2})},
                   interp.MapV.of([(interp.Pair(1, False), interp.Tup((1, (2,), True)))]),
                   interp.Ctor("Option", "Some", ((3,),))]
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cert.json"
-            certificate.write(path, {"values": values, "unknown": object()})
-            got = tv.loads(path.read_text())
+            path = Path(tmp) / "cache"
+            rl_reward.RewardCache(path).put("key", {"values": values, "unknown": object()}, None)
+            got = rl_reward.RewardCache(path).get("key")["signals"]
             self.assertEqual(got["values"], values)
             self.assertIn("object", str(got["unknown"]))
-            self.assertEqual(tv.loads(tv.dumps(got)), got)
 
-    def test_certificate_round_trips_strings_with_surrogate_code_points(self):
+    def test_reward_cache_round_trips_strings_with_surrogate_code_points(self):
         key = "\ud800\udc00"
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cert.json"
-            certificate.write(path, {"source": {key: "\ud800"}})
-            self.assertEqual(tv.loads(path.read_text())["source"], {key: "\ud800"})
+            path = Path(tmp) / "cache"
+            rl_reward.RewardCache(path).put("one", {"source": {key: "\ud800"}}, None)
+            self.assertEqual(rl_reward.RewardCache(path).get("one")["signals"]["source"], {key: "\ud800"})
 
     def test_malformed_mutant_cannot_supply_evidence(self):
         ty = {"seq": "seq"}
@@ -124,13 +124,11 @@ class RewardValues(unittest.TestCase):
         self.assertEqual(got["status"], "reference result has no t value")
         self.assertEqual(got["skipped"]["reference result has no t value"], 1)
 
-    def test_feedback_reports_an_unreadable_example_and_formats_large_results(self):
+    def test_feedback_reports_an_unreadable_example(self):
         task = surface.parse("t 1\ntask f(x: int) returns (r: seq<seq>)\n{\n r := [];\n}\n")
         point = {"args": [("int", 1)], "expected": ("seq-of-seq", -1)}
         message, = spec_quality.witnesses(task, {"points": [point]})
         self.assertIn("does not fit", message)
-        large = 1 << 18000
-        self.assertEqual(int(spec_quality._literal(large), 0), large)
 
     def test_wrong_runtime_shape_names_the_refusal(self):
         task = surface.parse("t 1\ntask f(x: seq) returns (r: seq<bool>)\n{\n r := x;\n}\n")
@@ -151,7 +149,7 @@ class RewardValues(unittest.TestCase):
         program = "t 1\ntask f(x: int) returns (r: seq<bool>)\n{\n r := [1];\n}\n"
         _, row = spec_panel._matching_rows(("reference", program))
         self.assertEqual(row["usable"], 0)
-        self.assertGreater(row["skipped"]["reference result has no t value"], 0)
+        self.assertIsNone(row["rows"])
 
     def test_invalid_runtime_mutant_does_not_count(self):
         task = surface.parse("t 1\ntask f(x: int) returns (r: seq<bool>)\n ensures true\n{\n r := [true];\n}\n")
@@ -161,7 +159,7 @@ class RewardValues(unittest.TestCase):
             got = spec_check.check_task(task, entry, 1, random.Random(1))
         self.assertNotIn("completeness", got)
 
-    def test_dev_grades_keep_the_declared_value_in_tests_json(self):
+    def test_dev_grades_report_a_set_as_a_json_array(self):
         task = surface.parse("t 1\ntask f(s: set) returns (r: set)\n{\n r := s;\n}\n")
         entry = answer.entry_of("Keep a set", ["assert f({1, 2}) == {1, 2}"], typed=True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,8 +170,7 @@ class RewardValues(unittest.TestCase):
             with patch.object(se, "extract_tag", return_value=0):
                 pick_stopping_step.score_tag(root, [1], {1: entry})
             report = (root / "tests.json").read_text()
-            self.assertNotIsInstance(json.loads(report)["1"]["points"][0]["got"], list)
-            self.assertEqual(tv.loads(report)["1"]["points"][0]["got"], frozenset({1, 2}))
+            self.assertEqual(json.loads(report)["1"]["points"][0]["got"], [1, 2])
 
     def test_cyclic_result_keeps_the_rest_of_the_evidence(self):
         cyclic = []
@@ -186,12 +183,12 @@ class RewardValues(unittest.TestCase):
         self.assertEqual(signals["draws"], 17)
 
     @unittest.skipUnless(py_sandbox.available(), "the oracle runs in the Python sandbox")
-    def test_sandbox_carries_the_same_nested_value_as_the_evidence_file(self):
-        value = {(1,): {1 << 18000, 5}, ("tuple",): frozenset({"x"})}
+    def test_sandbox_literal_oracle_preserves_nested_values(self):
+        value = {(1,): {2**54, 5}, ("tuple",): {"x"}}
         with py_sandbox.Session("def f(x): return x" + tv.wrapper("f"), tv.LITERAL_CALL) as session:
             got = tv.decode(session.call(tv.encode([value])))
         self.assertEqual(type(got), dict)
-        self.assertIsInstance(got[("tuple",)], frozenset)
+        self.assertIsInstance(got[("tuple",)], set)
         self.assertEqual(got, value)
 
     def test_unreadable_example_is_counted_with_its_reason(self):
@@ -200,3 +197,66 @@ class RewardValues(unittest.TestCase):
         record = spec_check.check_points(task, {"points": [point]})
         self.assertEqual(record["points_skipped"], {"reference result has no t value": 1})
         self.assertEqual(record["points_held"], 0)
+
+
+class GradeFormat(unittest.TestCase):
+    def test_grading_writers_and_plain_json_readers_agree(self):
+        import contextlib
+        import io
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        import coverage_corpus
+        import grade
+        import pool_pick
+        import score_gate
+        import spec_scorecard
+
+        value = [2**53 + 1]
+        entry = answer.entry_of("Identity", [f"assert f({value}) == {value}"])
+        pool = {1: entry}
+        source = "t 1\ntask f(x: seq) returns (r: seq)\n ensures r == x\n{\n r := x;\n}\n"
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            tag = root / "one"
+            raw = tag / "raw"
+            raw.mkdir(parents=True)
+            reply = f"```t\n{source}```"
+            (raw / "1.json").write_text(json.dumps({"task_id": 1, "fn": "f", "reply": reply}))
+            (tag / "kernels.md").touch()
+            (root / "solutions").touch()
+            options = SimpleNamespace(model="one", pool="v5", out=root / "table")
+            with patch.object(se, "pool", return_value=pool), patch.object(se, "OUT_ROOT", root):
+                writers = [
+                    (grade.cmd_replies, lambda: grade.cmd_replies(SimpleNamespace(out=tag, replies=raw))),
+                    (se.cmd_tests, lambda: se.cmd_tests(options)),
+                    (pick_stopping_step.score_tag, lambda: pick_stopping_step.score_tag(tag, [1], pool)),
+                ]
+                for writer, write in writers:
+                    write()
+                    data = (tag / "tests.json").read_text()
+                    readers = [
+                        (spec_gate, lambda: spec_gate.main(["one", "--python", str(root / "solutions")]), []),
+                        (coverage_corpus, coverage_corpus.main, ["--corpus", "mbpp", "--out", str(root / "coverage")]),
+                        (spec_scorecard, lambda: spec_scorecard.score("one", pool, 1, root), []),
+                        (se, lambda: se.cmd_table(options), []),
+                        (pool_pick, pool_pick.main, [str(tag), "--keys", str(root / "keys")]),
+                        (score_gate, lambda: score_gate.tag_answers("one", {1}, {}, {}), []),
+                    ]
+                    for reader, read, argv in readers:
+                        with self.subTest(writer=writer.__name__, reader=reader.__name__):
+                            observed = []
+
+                            def loads(text, **kw):
+                                record = json.loads(text, **kw)
+                                if text == data:
+                                    observed.append(record["1"]["points"])
+                                return record
+
+                            parser = Mock(wraps=json)
+                            parser.loads = loads
+                            with patch.object(reader, "json", parser), patch.object(sys, "argv", ["test", *argv]), \
+                                    patch.object(coverage_corpus, "SE", root), patch.object(coverage_corpus, "HERE", tag):
+                                read()
+                            self.assertEqual(observed, [[{"verdict": "pass", "got": value, "expected": value}]])

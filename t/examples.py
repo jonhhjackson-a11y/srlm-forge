@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import ast
 import collections
+import json
 import sys
 from pathlib import Path
 
@@ -45,7 +46,6 @@ import py_sandbox  # noqa: E402
 import python_beside  # noqa: E402
 import spec_first  # noqa: E402
 import spec_first_rows  # noqa: E402
-import typed_values  # noqa: E402
 import verify_py  # noqa: E402
 
 DRAFTS = 5                     # Python solutions asked for: one greedy, the rest sampled as the gate samples them
@@ -210,7 +210,7 @@ def run(fs: list[dict], inputs: list[tuple]) -> list[dict]:
         try:
             # annotations are read as text and never evaluated: a draft that writes `List[int]` without importing
             # List is a NameError before Python 3.14 and would answer nothing
-            session = py_sandbox.Session(FUTURE + f["code"] + typed_values.wrapper(f["fn"]), typed_values.LITERAL_CALL)
+            session = py_sandbox.Session(FUTURE + f["code"] + verify_py._wrapper(f["fn"], f["kinds"]), "_t_repr_call")
         except py_sandbox.LoadError:                            # a draft that does not load answers nothing
             for row in rows:
                 row["said"].append(None)
@@ -218,11 +218,10 @@ def run(fs: list[dict], inputs: list[tuple]) -> list[dict]:
         with session:
             for row in rows:
                 try:
-                    args = [verify_py.fit(a, k) for a, k in zip(row["args"], f["kinds"])]
-                    value = typed_values.decode(session.call(typed_values.encode(args)))
+                    value = session.call([list(row["args"])])
                 except (py_sandbox.CallError, py_sandbox.CallTimeout, py_sandbox.Unrepresentable):
-                    value = typed_values.NO_VALUE
-                row["said"].append(None if value is typed_values.NO_VALUE else typed_values.literal_text(value))
+                    value = None
+                row["said"].append(value if isinstance(value, str) and read_value(value)[0] else None)
     return rows
 
 
@@ -247,7 +246,7 @@ class Dialogue:
         for i in sorted(self.alive):
             said = row["said"][i]
             if said is not None:
-                seen.setdefault(typed_values.dumps(canon(read_value(said)[1]), sort_keys=True), [said, 0])[1] += 1
+                seen.setdefault(json.dumps(canon(read_value(said)[1]), sort_keys=True, default=repr), [said, 0])[1] += 1
         return sorted(((said, count) for said, count in seen.values()), key=lambda g: -g[1])
 
     def _raising(self, row: dict) -> int:
@@ -401,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     for t in tests:
         print(f'  --test "{t}"')
     if a.json:
-        a.json.write_text(typed_values.dumps({"fn": made["fn"], "tests": tests, "drafts": made}, indent=1) + "\n", encoding="utf-8")
+        a.json.write_text(json.dumps({"fn": made["fn"], "tests": tests, "drafts": made}, indent=1) + "\n", encoding="utf-8")
     return 0 if tests else 1
 
 

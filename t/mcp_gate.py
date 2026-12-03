@@ -30,6 +30,7 @@ The protocol layer is locallm/dawnr_harness/mcp_server.py's (both protocol eras,
 """
 from __future__ import annotations
 
+import json
 import sys
 from fractions import Fraction
 from pathlib import Path
@@ -39,7 +40,6 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "locallm"))
 
-import typed_values
 from dawnr_harness.mcp_server import Server                     # noqa: E402
 from dawnr_harness.tools import validate                        # noqa: E402
 
@@ -219,7 +219,7 @@ class Gate(Server):
         except Exception as error:                              # noqa: BLE001 -- a check that broke is said, never passed
             return {"content": [{"type": "text", "text": f"the check could not be run ({type(error).__name__}: {error})"[:400]}], "isError": True}
         return {"content": [{"type": "text", "text": out["text"]}],
-                "structuredContent": typed_values.json_record(out["data"]), "isError": False}
+                "structuredContent": json.loads(json.dumps(out["data"], default=str)), "isError": False}
 
 
 def main(argv=None) -> int:

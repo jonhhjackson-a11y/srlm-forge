@@ -270,8 +270,8 @@ def draw_check(task: dict, tid: int, entry: dict, runner: bd.Runner, dropped: li
             check["agreed"] += 1
             continue
         check["differed"] += 1
-        check.setdefault("witness", {"input": list(args), "program": mine[1],
-                                     "reference": theirs[1]})
+        check.setdefault("witness", {"input": bd._brief(list(args)), "program": bd._brief(mine[1]),
+                                     "reference": bd._brief(theirs[1])})
     if check["differed"]:
         fraction = check["differed"] / check["answered_by_both"]
         check["differ_fraction"] = round(fraction, 4)
@@ -520,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{len({(f['file'], f['line']) for f in result['out_of_the_panels']})} rows match a problem already "
               f"out of the panels ({a.panels.name}); not refused")
     if a.json:
-        a.json.write_text(typed_values.dumps({"rule": RULE, "sources": SOURCES, **result}, indent=1) + "\n", encoding="utf-8")
+        a.json.write_text(json.dumps({"rule": RULE, "sources": SOURCES, **result}, indent=1) + "\n", encoding="utf-8")
     if a.write_policy:
         a.write_policy.write_text(json.dumps(policy_of(result, a.rows, a.split), indent=1) + "\n", encoding="utf-8")
         print(f"wrote {a.write_policy}")

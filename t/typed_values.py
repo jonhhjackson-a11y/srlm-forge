@@ -28,8 +28,11 @@ name a datatype the task must declare: `{"option": T}` (None or a T) and `{"sum"
 strings and lists of ints). The point carries the type as its kind, `t:` and the type as JSON, so that no other kind
 ("int", "seq", "seq-of-seq", ...) is ever confused with one of these.
 
-The sandbox transports JSON. The wrapper sends arguments and returns results with the same tagged JSON codec
-that writes the comparison records. Tuples, sets and compound map keys keep their types across both boundaries.
+Crossing into the sandbox. A person's function runs in t/py_sandbox.py, whose calls cross as JSON: no tuple, no
+set, no dict with a key that is not a string. So for these values the code loaded there gets one more function,
+which takes the arguments as the text of a Python literal and gives back the text of its result's literal
+(`wrapper`), read on this side by `ast.literal_eval` again. verify_py's `_t_repr_call` already sends results back
+as `repr` text; this sends the arguments the same way. The sandbox itself is not changed.
 
 Drawn inputs (`draw`) keep each example's shape, as spec_check.draw does for the kinds it knows: a str stays a str
 of about the same length and alphabet, a tuple keeps its length and the kinds of its components, a dict draws keys
@@ -40,8 +43,6 @@ from __future__ import annotations
 import ast
 import json
 import math
-import inspect
-import textwrap
 from fractions import Fraction
 import random
 import sys
@@ -50,7 +51,6 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import evidence_json
 import interp                                                   # noqa: E402
 
 PREFIX = "t:"
@@ -410,7 +410,7 @@ def read_at(v, ty, dts: dict | None = None):
 
 
 def _read_at(v, ty, dts):
-    if v is NO_VALUE or isinstance(v, evidence_json.Unencoded):
+    if v is NO_VALUE:
         raise Unreadable("the function answered no literal")
     if ty == "seq-of-seq":
         ty = {"seq": "seq"}
@@ -537,62 +537,54 @@ def fits(v, ty, dts: dict | None = None) -> bool:
         return False
 
 
-def literal_text(v) -> str:
-    """A value as a test writes it: repr, with a set's elements in a fixed order (a set of strings prints in an order
-    that changes from one run of Python to the next)."""
-    if isinstance(v, (set, frozenset)):
-        return "{" + ", ".join(sorted((literal_text(x) for x in v))) + "}" if v else "set()"
-    if isinstance(v, dict):
-        return "{" + ", ".join(f"{literal_text(k)}: {literal_text(x)}" for k, x in v.items()) + "}"
-    if isinstance(v, tuple):
-        inner = ", ".join(literal_text(x) for x in v)
-        return f"({inner},)" if len(v) == 1 else f"({inner})"
-    if isinstance(v, list):
-        return "[" + ", ".join(literal_text(x) for x in v) + "]"
-    if isinstance(v, int) and v.bit_length() > 4096:
-        return hex(v)
-    try:
-        return repr(v)
-    except (ValueError, RecursionError):
-        return dumps(v)
-
-
-# --------------------------------------------------------------- evidence files --
-
-def json_record(record):
-    return evidence_json.json_record(record, interp)
-
-
-def dumps(record, **options):
-    return evidence_json.dumps(record, interp, **options)
-
-
-def loads(text):
-    return evidence_json.loads(text, interp)
-
-
 # ------------------------------------------------------------------ the crossing --
 
+# Appended to the person's code in the sandbox: the arguments arrive as one literal's text, the result leaves as
+# its literal's text, a dict, list, tuple or set of another class (a Counter, a defaultdict, a namedtuple) written
+# as the plain one it compares equal to. A value with no literal (an object) leaves as text literal_eval refuses.
+_WRAPPER = '''
+
+def {name}(_t_text):
+    import ast as _t_ast
+
+    def _t_plain(v, depth=0):
+        if depth > 40:
+            raise TypeError("nested too deep")
+        if isinstance(v, dict):
+            return {{_t_plain(k, depth + 1): _t_plain(x, depth + 1) for k, x in v.items()}}
+        if isinstance(v, (set, frozenset)):
+            return {{_t_plain(x, depth + 1) for x in v}}
+        if isinstance(v, tuple):
+            return tuple(_t_plain(x, depth + 1) for x in v)
+        if isinstance(v, list):
+            return [_t_plain(x, depth + 1) for x in v]
+        if v is None or isinstance(v, (bool, int, float, str)):
+            return v
+        raise TypeError(type(v).__name__)
+    _t_out = {fn}(*_t_ast.literal_eval(_t_text))      # what the function raises is the function's
+    try:
+        return repr(_t_plain(_t_out))
+    except TypeError:
+        return "<no literal>"
+'''
+
+
 def wrapper(fn: str) -> str:
-    """Give the sandbox the same literal codec without access to the repository."""
-    source = textwrap.indent(inspect.getsource(evidence_json), "    ")
-    return (f"\n\ndef _t_evidence_codec():\n{source}\n"
-            "    return loads, dumps\n"
-            f"def {LITERAL_CALL}(text, codec=_t_evidence_codec()):\n"
-            f"    value = {fn}(*codec[0](text, strict=True))\n"
-            f"    return codec[1](value)\n")
+    return _WRAPPER.format(name=LITERAL_CALL, fn=fn)
 
 
 def encode(args: list) -> list:
-    """Carry the call as one JSON string through the ordinary sandbox argument list."""
-    return [evidence_json.dumps(args)]
+    """A call's arguments as the one JSON string the wrapper takes."""
+    return [repr(tuple(args))]
 
 
 def decode(text):
-    """Read Python literals and refuse any unrepresentable member of the answer."""
+    """The wrapper's answer as the value it is; NO_VALUE for an answer that is no literal."""
+    if not isinstance(text, str):
+        return NO_VALUE
     try:
-        return evidence_json.loads(text, strict=True)
-    except (ValueError, TypeError, IndexError, RecursionError, ArithmeticError):
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
         return NO_VALUE
 
 

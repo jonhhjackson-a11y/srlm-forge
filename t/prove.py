@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import sys
 from pathlib import Path
 
@@ -47,8 +48,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import answer as gate                                           # noqa: E402
-import typed_values
 import dafny_feedback                                           # noqa: E402
+import typed_values
 import interp                                                   # noqa: E402
 import proof_kind                                               # noqa: E402
 import python_beside                                            # noqa: E402
@@ -109,8 +110,8 @@ def pins_down(task: dict, n: int = PIN_INPUTS) -> dict:
             mutants += 1
             rejected += not accepts
             if accepts and witness is None:
-                witness = {"args": {p["name"]: v for p, v in zip(task["params"], values)},
-                           "right": right, "also_accepted": wrong}
+                witness = {"args": {p["name"]: interp._j(v) for p, v in zip(task["params"], values)},
+                           "right": interp._j(right), "also_accepted": interp._j(wrong)}
     return {"inputs": len(points), "mutants": mutants, "rejected": rejected,
             "completeness": (rejected / mutants) if mutants else None, "witness": witness}
 
@@ -242,7 +243,7 @@ def prove(spec: dict, student=None, answers: int = 5, max_new: int = 1024, prove
 
 
 def _value(v) -> str:
-    return typed_values.dumps(v)
+    return json.dumps(v)
 
 
 def render_proof(r: dict) -> str:
@@ -406,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         r = prove(spec, student, a.answers, max_new=a.max_new, jobs=a.jobs, tests=tests)
         print(render_proof(r))
         if a.json:
-            a.json.write_text(typed_values.dumps(r, indent=1) + "\n", encoding="utf-8")
+            a.json.write_text(json.dumps(r, indent=1, default=str) + "\n", encoding="utf-8")
         shown = r["shown"] or {}
         if a.save_t and shown:
             a.save_t.write_text(shown["program"].rstrip() + "\n", encoding="utf-8")
@@ -435,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
                 python_beside.api_decode("openai", [a.python], a.python_name), "v5" if a.reference else a.prompt, a.answers, a.max_new)
     print(render_specs(r))
     if a.json:
-        a.json.write_text(typed_values.dumps(r, indent=1) + "\n", encoding="utf-8")
+        a.json.write_text(json.dumps(r, indent=1, default=str) + "\n", encoding="utf-8")
     if a.save:
         specs = r["specifications"]
         if 1 <= a.pick <= len(specs):

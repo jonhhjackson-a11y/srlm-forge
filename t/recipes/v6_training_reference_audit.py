@@ -24,7 +24,6 @@ import sys
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
 import spec_check
-import typed_values
 import spec_experiment as se
 from v6_compare import confirmed_specification
 
@@ -166,7 +165,7 @@ def prepare_repairs(args):
 
 def worker(directory, key):
     resource.setrlimit(resource.RLIMIT_AS, (8192 * 1024**2, 8192 * 1024**2))
-    job = typed_values.loads((directory / 'jobs' / (key + '.json')).read_text())
+    job = json.loads((directory / 'jobs' / (key + '.json')).read_text())
     task, entry = job['task'], job['entry']
     if entry is None:
         result = {'status': 'problem not in pool', 'confirmed_reference': False}
@@ -183,7 +182,7 @@ def worker(directory, key):
         result = {'status': verdict['status'], 'verdict': verdict, 'body_examples': body_examples,
                   'body_examples_all_pass': bool(body_examples) and all(r['verdict'] == 'pass' for r in body_examples),
                   'confirmed_reference': confirmed}
-    (directory / 'results' / (key + '.json')).write_text(typed_values.dumps(result, indent=2) + '\n')
+    (directory / 'results' / (key + '.json')).write_text(json.dumps(result, indent=2) + '\n')
 
 
 def run(args):
@@ -222,7 +221,7 @@ def run(args):
             node = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == 'worker')
             return ast.dump(node, include_attributes=False)
         assert worker_ast(args.reuse / 'recipes/v6_training_reference_audit.py') == worker_ast(Path(__file__))
-        previous = [typed_values.loads(line) for line in (args.reuse / 'results.jsonl').read_text().splitlines()]
+        previous = [json.loads(line) for line in (args.reuse / 'results.jsonl').read_text().splitlines()]
         assert len(previous) == previous_summary['programs'] == len(manifest['selected'])
         assert {v['program_sha256'] for v in previous} == {v['program_sha256'] for v in manifest['selected']}
         reused = {v['program_sha256']: v for v in previous}
@@ -232,14 +231,14 @@ def run(args):
         assert digest(path) == item['task_sha256']
         job = {'task': json.loads(path.read_text()), 'entry': pool.get(item['task_id'])}
         job_path = directory / 'jobs' / (key + '.json')
-        job_path.write_text(typed_values.dumps(job) + '\n')
+        job_path.write_text(json.dumps(job) + '\n')
         if key in reused:
-            previous_job = typed_values.loads((args.reuse / 'jobs' / (key + '.json')).read_text())
-            if previous_job != typed_values.loads(job_path.read_text()):
+            previous_job = json.loads((args.reuse / 'jobs' / (key + '.json')).read_text())
+            if previous_job != json.loads(job_path.read_text()):
                 del reused[key]
             else:
                 assert all(reused[key][k] == item[k] for k in ('task_id', 'source_rows', 'task_sha256'))
-                (directory / 'results' / (key + '.json')).write_text(typed_values.dumps(reused[key], indent=2) + '\n')
+                (directory / 'results' / (key + '.json')).write_text(json.dumps(reused[key], indent=2) + '\n')
 
     def measure(item):
         key = item['program_sha256']
@@ -254,23 +253,23 @@ def run(args):
                 process.wait()
                 result = {'status': 'timeout', 'confirmed_reference': False}
             else:
-                result = (typed_values.loads(result_path.read_text()) if code == 0 and result_path.exists()
+                result = (json.loads(result_path.read_text()) if code == 0 and result_path.exists()
                           else {'status': 'worker failure', 'exit_code': code, 'confirmed_reference': False})
         result.update({k: item[k] for k in ('program_sha256', 'task_id', 'source_rows', 'task_sha256')})
-        result_path.write_text(typed_values.dumps(result, indent=2) + '\n')
+        result_path.write_text(json.dumps(result, indent=2) + '\n')
         return result
 
     results = list(reused.values())
     with (directory / 'results.jsonl').open('w') as stream, ThreadPoolExecutor(max_workers=4) as executor:
         for result in results:
-            stream.write(typed_values.dumps(result, sort_keys=True) + '\n')
+            stream.write(json.dumps(result, sort_keys=True) + '\n')
         stream.flush()
         print(f'Reused {len(reused)} unchanged reference checks; measuring {count-len(reused)}.', flush=True)
         pending = {executor.submit(measure, item) for item in manifest['selected'] if item['program_sha256'] not in reused}
         for future in as_completed(pending):
             result = future.result()
             results.append(result)
-            stream.write(typed_values.dumps(result, sort_keys=True) + '\n')
+            stream.write(json.dumps(result, sort_keys=True) + '\n')
             stream.flush()
             print(f"{len(results)}/{count} {result['task_id']} {result['status']} confirmed={result['confirmed_reference']}", flush=True)
     assert len(results) == count

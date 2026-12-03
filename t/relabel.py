@@ -102,6 +102,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import fuzz_lower                                               # noqa: E402
+import interp
 import harness                                                  # noqa: E402
 import loop_filter                                              # noqa: E402
 import spec_check                                               # noqa: E402
@@ -464,7 +465,7 @@ def execute_against_reference(renamed: dict, entry: dict, tid: int, n: int, seed
                 tally["reference-raised"] += 1
                 continue
             drawn = dict(point, args=list(zip(kinds, args)), expected=(rkind, out), char_expected=False)
-            got = se.run_point(renamed, drawn)
+            got = se.evaluate_point(renamed, drawn)
             verdict = got["verdict"]
             if verdict == "type":
                 tally[got["reason"]] += 1
@@ -475,7 +476,7 @@ def execute_against_reference(renamed: dict, entry: dict, tid: int, n: int, seed
                 tally["requires-excluded"] += 1
             else:
                 return {"status": f"exec-{verdict}", "shape": shape,
-                        "witness": {"args": args, "reference_said": out, "program_said": got.get("got"),
+                        "witness": {"args": args, "reference_said": out, "program_said": interp._j(got.get("got")),
                                     "why": got.get("why")}}
     counts = {"executed": tally["pass"], "executed_excluded": tally["requires-excluded"],
               "executed_reference_raised": tally["reference-raised"], "executed_total": n * len(points)}
@@ -1023,18 +1024,18 @@ def main(argv: list[str] | None = None) -> int:
     # Every row is checked once more the way the corpus builder will check it, on the whole row's text:
     # a relabel that names a held-out, listed or dev problem anywhere is a bug here, not a row to drop.
     for row in rows:
-        bad = loop_filter.validate_training_data(typed_values.dumps(row, sort_keys=True), gates.held_out | gates.dev,
+        bad = loop_filter.validate_training_data(json.dumps(row, sort_keys=True), gates.held_out | gates.dev,
                                                  names=[row["task"]], task_ids=[row["task_id"]])
         if not bad.ok or gates.forbids(row["task_id"]):
             raise SystemExit(f"a relabel row for {row['task_id']} names a gated problem: "
                              f"{loop_filter.held_out_detail(bad.held_out) if bad.held_out else loop_filter.same_task_detail(bad)}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text("".join(typed_values.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
+    args.out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
     dup_path = args.duplicates or args.out.with_name(args.out.name.replace("relabel-", "relabel-duplicates-", 1)
                                                      if args.out.name.startswith("relabel-")
                                                      else f"duplicates-{args.out.name}")
     dup_path.parent.mkdir(parents=True, exist_ok=True)
-    dup_path.write_text("".join(typed_values.dumps(r, sort_keys=True) + "\n" for r in dups), encoding="utf-8")
+    dup_path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in dups), encoding="utf-8")
     write_report(args.report, args, args.split, pool_name, len(pool), tags, per_set, programs, distinct,
                  outcomes, index, gates, args.out, dup_path, lazy, pool, train_ids, excluded)
     kinds = Counter(o["kind"] for o in outcomes)

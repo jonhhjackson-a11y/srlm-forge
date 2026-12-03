@@ -28,6 +28,7 @@ import datetime
 import hashlib
 import json
 import re
+import pprint
 import random
 import copy
 import signal
@@ -138,11 +139,14 @@ CROSS_PER_DRAW = 3              # earlier draws whose answers are put to the ens
 MIN_COMPLETENESS = 0.6          # SAFE's floor for a usable specification (arXiv:2410.15756, 3.2)
 
 
-def reference_input(entry: dict) -> str:
-    """Identify the oracle, its call convention and every example used to check it."""
+def reference_inputs(entry: dict) -> tuple:
+    """The oracle, its call convention and every example used to check it."""
     rec = entry.get("rec", {})
-    inputs = (entry["fn"], rec.get("code"), rec.get("test_list"), entry.get("points"))
-    return hashlib.sha256(typed_values.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return entry["fn"], rec.get("code"), rec.get("test_list"), entry.get("points")
+
+
+def reference_input(entry: dict) -> str:
+    return hashlib.sha256(pprint.pformat(reference_inputs(entry)).encode()).hexdigest()
 
 
 def keep_witnesses(old: dict, new: dict) -> dict:
@@ -1167,7 +1171,7 @@ def main() -> int:
     root = HERE / "out" / "spec-experiment"
     out_path = HERE / "out" / "spec-disagree.json"
     try:
-        prev = typed_values.loads(out_path.read_text())
+        prev = json.loads(out_path.read_text())
     except (OSError, ValueError):
         prev = {}
     tags = a.tags or sorted(p.name for p in root.glob("*") if (p / "kernels.md").exists())
@@ -1236,8 +1240,8 @@ def main() -> int:
             tally[key] += 1
             rows.append((tag, name, r))
             if key == "disagrees":
-                print(f"DISAGREES {tag}/{name}: ensures[{r['ensures']}] is false at args={typed_values.literal_text(r['args'])}, "
-                      f"the problem's solution answers {typed_values.literal_text(r['reference_said'])}")
+                print(f"DISAGREES {tag}/{name}: ensures[{r['ensures']}] is false at args={r['args']}, "
+                      f"the problem's solution answers {r['reference_said']!r}")
     print(f"\n{sum(tally.values())} tasks checked against their problem's own solution, {a.n} draws each: "
           f"{tally['agrees']} agree, {tally['disagrees']} disagree, {tally['other']} could not be checked")
     # A tag that produced no rows was NOT checked, whatever the command asked for,
@@ -1284,8 +1288,8 @@ def main() -> int:
              f"- disagree: {tally['disagrees']}", f"- could not be checked: {tally['other']}", ""]
     for tag, name, r in rows:
         if r["status"] == "disagrees":
-            lines.append(f"- `{tag}/{name}`: ensures[{r['ensures']}] false at `{typed_values.literal_text(r['args'])}`, "
-                         f"the problem's solution answers `{typed_values.literal_text(r['reference_said'])}`")
+            lines.append(f"- `{tag}/{name}`: ensures[{r['ensures']}] false at `{r['args']}`, "
+                         f"the problem's solution answers `{r['reference_said']!r}`")
     a.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # machine-readable, so loop_dataset.py can keep these out of a pool and preflight.py can count them
     # the program itself, not only its name: two tags can answer the same problem, and only the answer whose
@@ -1322,7 +1326,7 @@ def main() -> int:
                          "only": a.only, "counts": tally, "checked_nothing": empty,
                          "when": datetime.datetime.now(datetime.timezone.utc).isoformat()}]}
     temp = out_path.with_suffix(".tmp")
-    temp.write_text(typed_values.dumps(updated, indent=1) + "\n", encoding="utf-8")
+    temp.write_text(json.dumps(updated, indent=1) + "\n", encoding="utf-8")
     temp.replace(out_path)
     # relative_to raises when --out is outside the repository or given as a
     # relative path from elsewhere, which failed a run on 2026-09-19 AFTER the

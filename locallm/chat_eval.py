@@ -162,6 +162,14 @@ def judge(got: dict, user: str) -> dict:
             "repeated_after_failure": repeated, "repaired": bool(failed) and failed[0] == 0 and pass_all}
 
 
+def _jsonable(v):
+    try:
+        json.dumps(v)
+        return v
+    except (TypeError, ValueError):
+        return repr(v)
+
+
 def spec_agreement(program: str | None, entry: dict, n: int = 200, seed: int = 0) -> dict:
     """The answer's specification against the problem's own solution on n drawn inputs
     (t/spec_check.check_task, the check the held-out scorer applies as step 8), brought to
@@ -174,7 +182,6 @@ def spec_agreement(program: str | None, entry: dict, n: int = 200, seed: int = 0
     first input that does not; anything else is the check's own refusal, reported, never
     counted as either."""
     import random
-    import typed_values
     import spec_check
     import surface
     if not program:
@@ -187,7 +194,7 @@ def spec_agreement(program: str | None, entry: dict, n: int = 200, seed: int = 0
         r = spec_check.comparison(task, entry, n, random.Random(seed))
     except Exception as e:                                        # noqa: BLE001
         return {"status": f"check failed: {type(e).__name__}"}
-    return {**typed_values.json_record(r), "admitted": spec_check.admission(r) is None}
+    return {**{k: _jsonable(v) for k, v in r.items()}, "admitted": spec_check.admission(r) is None}
 
 
 COUNTED = ("parses", "well_formed", "examples_all_pass", "got_failing_verdict", "acted_on_failure",

@@ -110,7 +110,6 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import typed_values  # noqa: E402
 import spec_experiment as se   # noqa: E402  (pool, build_prompt, outdir, model_tag)
 
 DEFAULT_BASE = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
@@ -410,7 +409,7 @@ def check_reply(reply: str, entry: dict) -> tuple[bool, str, str]:
     src = tests_src[idx].strip() if idx < len(tests_src) else f"test point {idx}"
     r = results[idx]
     if overall == "fail":
-        msg = f"assertion `{src}` failed: expected {typed_values.literal_text(r['expected'])}, got {typed_values.literal_text(r['got'])}"
+        msg = f"assertion `{src}` failed: expected {r['expected']!r}, got {r['got']!r}"
     elif overall == "undefined":
         msg = f"assertion `{src}` hit undefined behavior in the interpreter: {r.get('why', '')}"
     elif overall == "requires-excluded":

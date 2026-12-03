@@ -215,8 +215,8 @@ def score_tag(d: Path, ids: list[int], pool: dict) -> dict[int, dict]:
         overall = overall_verdict([v["verdict"] for v in verdicts])
         passed = sum(v["verdict"] == "pass" for v in verdicts)
         results[tid] = {"name": row["name"], "overall": overall, "passed": passed, "total": len(points)}
-        tests[str(tid)] = {"name": row["name"], "overall": overall, "points": verdicts}
-    se.write_record(d / "tests.json", tests)
+        tests[tid] = {"name": row["name"], "overall": overall, "points": verdicts}
+    (d / "tests.json").write_text(json.dumps(tests, indent=1), encoding="utf-8")
     return results
 
 

@@ -42,7 +42,6 @@ import harness                                                  # noqa: E402
 import loop_dataset                                             # noqa: E402
 import proof_repair                                             # noqa: E402
 import spec_experiment as se                                    # noqa: E402
-import typed_values
 import spec_gate                                                # noqa: E402
 import surface                                                  # noqa: E402
 
@@ -114,7 +113,7 @@ def gather(ids: list[str], sources: list[str]) -> dict:
             d = se.OUT_ROOT / se.model_tag(tag)
             try:
                 e = json.loads((d / "extract.json").read_text(encoding="utf-8")).get(tid) or {}
-                t = typed_values.loads((d / "tests.json").read_text(encoding="utf-8")).get(tid) or {}
+                t = json.loads((d / "tests.json").read_text(encoding="utf-8")).get(tid) or {}
                 raw = json.loads((d / "raw" / f"{tid}.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue

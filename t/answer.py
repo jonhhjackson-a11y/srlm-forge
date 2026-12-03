@@ -123,7 +123,7 @@ def _detail(reply: str, entry: dict, why: str) -> str:
             for source, point in zip(entry["rec"]["test_list"], entry["points"]):
                 v = se.run_point(task, point)
                 if v["verdict"] != "pass":
-                    got = f"it returns {typed_values.dumps(v['got'])[:60]}" if v.get("got") is not None else v["verdict"]
+                    got = f"it returns {json.dumps(v['got'])[:60]}" if v.get("got") is not None else v["verdict"]
                     return f" (`{source.strip()[:90]}`: {got})"
     except Exception:                                           # noqa: BLE001
         return ""
@@ -368,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
                "v5" if a.reference else a.prompt, a.answers, max_new=a.max_new, jobs=a.jobs, consistency=a.consistency)
     print(render(r))
     if a.json:
-        a.json.write_text(typed_values.dumps(r, indent=1) + "\n", encoding="utf-8")
+        a.json.write_text(json.dumps(r, indent=1, default=str) + "\n", encoding="utf-8")
     if a.save_python:
         source = ((r["shown"] or {}).get("python") or {}).get("source")
         if source:

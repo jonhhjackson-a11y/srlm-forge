@@ -45,7 +45,6 @@ sys.path.insert(0, str(HERE))
 import loop_dataset                                             # noqa: E402
 import repair                                                   # noqa: E402
 import spec_check                                               # noqa: E402
-import typed_values
 import spec_experiment as se                                    # noqa: E402
 import surface                                                  # noqa: E402
 
@@ -77,26 +76,26 @@ def spec_message(entry: dict, task: dict, result: dict) -> str | None:
     def call(args):
         shown = spec_check.python_arguments(list(args), spec_check.string_positions(entry),
                                             spec_check.nested_string_positions(entry))
-        return f"{entry['fn']}({', '.join(typed_values.literal_text(a) for a in shown)})"
+        return f"{entry['fn']}({', '.join(repr(a) for a in shown)})"
     try:
         if result.get("status") == "disagrees" and "args" in result:
             lines = [l.strip() for l in surface.print_task(task).splitlines() if l.strip().startswith("ensures ")]
             i = result.get("ensures")
             clause = lines[i] if isinstance(i, int) and 0 <= i < len(lines) else None
-            said = (SPEC_WRONG + f"For {call(result['args'])} the answer is {typed_values.literal_text(result.get('reference_said'))}, and "
+            said = (SPEC_WRONG + f"For {call(result['args'])} the answer is {result.get('reference_said')!r}, and "
                     + (f"this clause does not hold there:\n  {clause}" if clause else "the specification does not hold there."))
         elif result.get("status") == "agrees" and spec_check.complete(result, MIN_COMPLETENESS) is False:
             # the family that fell short gives the witness; an input-blind specification first
             cross = result.get("cross_completeness")
             if isinstance(cross, (int, float)) and cross < MIN_COMPLETENESS and result.get("cross_witness"):
                 w = result["cross_witness"]
-                said = (SPEC_WEAK + f"For {call(w['args'])} the answer is {typed_values.literal_text(w.get('reference_said'))}, and the "
-                        f"specification also accepts {typed_values.literal_text(_shaped(w.get('also_accepts'), w.get('reference_said')))}, "
+                said = (SPEC_WEAK + f"For {call(w['args'])} the answer is {w.get('reference_said')!r}, and the "
+                        f"specification also accepts {_shaped(w.get('also_accepts'), w.get('reference_said'))!r}, "
                         f"which is the answer for {call(w['which_is_the_answer_for'])}.")
             elif result.get("weak_witness"):
                 w = result["weak_witness"]
-                said = (SPEC_WEAK + f"For {call(w['args'])} the answer is {typed_values.literal_text(w.get('reference_said'))}, and the "
-                        f"specification also accepts {typed_values.literal_text(_shaped(w.get('also_accepts'), w.get('reference_said')))}.")
+                said = (SPEC_WEAK + f"For {call(w['args'])} the answer is {w.get('reference_said')!r}, and the "
+                        f"specification also accepts {_shaped(w.get('also_accepts'), w.get('reference_said'))!r}.")
             else:
                 return None
         elif result.get("status") == "agrees" and spec_check.no_wrong_answer_judged(result):
@@ -133,8 +132,8 @@ def message_for(stage: str, why: str | None, tests_entry: dict | None, row: dict
             if point.get("verdict") == "pass":
                 continue
             if "got" in point:
-                return ("tests", f"It fails one of the problem's tests: it returns {typed_values.literal_text(point['got'])} where "
-                                 f"{typed_values.literal_text(point.get('expected'))} is expected.")
+                return ("tests", f"It fails one of the problem's tests: it returns {point['got']!r} where "
+                                 f"{point.get('expected')!r} is expected.")
             return ("tests", "It does not fit the problem's tests: " + str(point.get("why", point.get("verdict"))))
         return None
     if not row or not cols:
@@ -231,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
                                                          "on the refused line (t/idiom_hints.py)")
     a = ap.parse_args(argv)
     pool_rows = [json.loads(l) for l in a.pool_rows.read_text(encoding="utf-8").splitlines() if l.strip()]
-    verdicts = typed_values.loads(a.verdicts.read_text(encoding="utf-8")).get("results", {}) if a.verdicts else None
+    verdicts = json.loads(a.verdicts.read_text(encoding="utf-8")).get("results", {}) if a.verdicts else None
     rows, report = build(a.from_samples, a.split, pool_rows, a.per_problem, verdicts, a.hints)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")

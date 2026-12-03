@@ -1038,7 +1038,7 @@ def _example_inputs(task: dict, tests: list[str], ins: list[str], limit: int = 1
     seen: set = set()
 
     def add(vals: list) -> None:
-        key = tuple(interp._tv(v) for v in vals)
+        key = repr([interp._tv(v) for v in vals])
         if key not in seen and len(out) < limit:
             seen.add(key)
             out.append({p["name"]: v for p, v in zip(params, vals)})
@@ -1125,8 +1125,7 @@ def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int 
             return
         if refusal and len(refusals) < outside:
             try:
-                args = [_t_value_to_py(env[p], k) for (p, _t), k in zip(names, ins)]
-                refusals.append(f"assert _t_refuses({fn}, *{typed_values.literal_text(args)})")
+                refusals.append(f"assert _t_refuses({fn}, *{[_t_value_to_py(env[p], k) for (p, _t), k in zip(names, ins)]!r})")
             except (ValueError, TypeError, OverflowError):
                 pass
         if refusal or got is None:
@@ -1137,18 +1136,16 @@ def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int 
             want = _t_value_to_py(checked, out)
         except (ValueError, TypeError, OverflowError, typed_values.Unreadable):
             return                                            # not a value a Python caller could pass (a bad code point)
-        shown_args = typed_values.literal_text(args)
-        shown_result = typed_values.literal_text(want)
         mods = interp.heap_mods(task)
         if mods:
             # SPEC.md "Heap (v1)": the call's result and each modified list's contents afterwards
             idx = [i for i, (p, _t) in enumerate(names) if p in mods]
             finals = [_t_value_to_py(heap[names[i][0]], "array") for i in idx]
-            asserts.append(f"assert _t_call_heap({fn}, {shown_args}, {idx!r}) == ({shown_result}, {typed_values.literal_text(finals)})")
-            strict.append(f"assert _t_same(_t_call_heap({fn}, {shown_args}, {idx!r}), ({shown_result}, {typed_values.literal_text(finals)}))")
+            asserts.append(f"assert _t_call_heap({fn}, {args!r}, {idx!r}) == ({want!r}, {finals!r})")
+            strict.append(f"assert _t_same(_t_call_heap({fn}, {args!r}, {idx!r}), ({want!r}, {finals!r}))")
             return
-        asserts.append(f"assert {fn}(*{shown_args}) == {shown_result}")
-        strict.append(f"assert _t_same({fn}(*{shown_args}), {shown_result})")
+        asserts.append(f"assert {fn}(*{args!r}) == {want!r}")
+        strict.append(f"assert _t_same({fn}(*{args!r}), {want!r})")
 
     for env in interp.domain(task, names, interp.MAX_POINTS):
         if len(asserts) >= n:

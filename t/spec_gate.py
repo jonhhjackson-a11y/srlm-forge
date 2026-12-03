@@ -63,8 +63,23 @@ DRAWS = 100
 BEYOND_DRAWS = 60
 
 
+def python_oracle(session: py_sandbox.Session):
+    """Call the sandbox and mark results its JSON transport cannot represent."""
+    def call(*args):
+        try:
+            return session.call(list(args))
+        except py_sandbox.CallTimeout:
+            raise spec_check.Timeout() from None
+        except py_sandbox.Unrepresentable:
+            return typed_values.NO_VALUE
+    return call
+
+
 def literal_oracle(session: py_sandbox.Session):
-    """Keep an unrepresentable answer distinct from an exception raised by the oracle."""
+    """`python_oracle` for a question whose values the reader typed (t/typed_values.py): the session holds the
+    function behind `typed_values.wrapper`, the arguments cross as one literal's text and the result comes back as
+    its literal, so a tuple, a set, a dict with int keys and None arrive as themselves. A result with no literal is
+    `typed_values.NO_VALUE`, which no type reads: the draw is skipped."""
     def call(*args):
         try:
             return typed_values.decode(session.call(typed_values.encode(list(args))))
@@ -76,8 +91,13 @@ def literal_oracle(session: py_sandbox.Session):
 
 
 def _session(code: str, entry: dict) -> tuple[py_sandbox.Session, object]:
-    session = py_sandbox.Session(code + typed_values.wrapper(entry["fn"]), typed_values.LITERAL_CALL)
-    return session, literal_oracle(session)
+    """The sandboxed function and the oracle that calls it: JSON for the kinds the plain reader reads, literal text
+    for the kinds it typed."""
+    if typed_values.entry_is_typed(entry):
+        session = py_sandbox.Session(code + typed_values.wrapper(entry["fn"]), typed_values.LITERAL_CALL)
+        return session, literal_oracle(session)
+    session = py_sandbox.Session(code, entry["fn"])
+    return session, python_oracle(session)
 
 
 def beyond_reason(larger: dict, ordinary: dict | None = None) -> str | None:
@@ -188,6 +208,36 @@ def promote_for_loop_dataset(v: dict, task_id: int, pool: str) -> dict:
     return v
 
 
+def _plain_witness(value):
+    """JSON object keys must be strings throughout a witness."""
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _plain_witness(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return all(_plain_witness(item) for item in value)
+    return True
+
+
+def export_result(record: dict) -> dict:
+    """Keep gate measurements and identify witnesses the plain JSON report cannot carry."""
+    out = dict(record)
+    for key in ("agreement", "larger", "ambiguous"):
+        if isinstance(out.get(key), dict):
+            out[key] = export_result(out[key])
+    for key in ("args", "reference_said", "another_solution_said", "domain_witness",
+                "weak_witness", "cross_witness", "contradicts_example"):
+        if key not in out:
+            continue
+        try:
+            if _plain_witness(out[key]):
+                json.dumps(out[key], allow_nan=False)
+                continue
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            pass
+        del out[key]
+        out[key + "_omitted"] = "witness cannot be represented in plain JSON"
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tags", nargs="+")
@@ -223,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             tally[v["why"] if not v["passes"] else "passes"] += 1
     print(f"spec_gate: {sum(tally.values())} answers judged: " + ", ".join(f"{v} {k}" for k, v in tally.most_common()))
     if a.json:
-        a.json.write_text(typed_values.dumps({"results": out}, indent=1) + "\n", encoding="utf-8")
+        a.json.write_text(json.dumps({"results": {key: export_result(v) for key, v in out.items()}}, indent=1) + "\n", encoding="utf-8")
     return 0
 
 

@@ -72,6 +72,7 @@ import loop_filter                                               # noqa: E402
 import spec_check                                               # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import surface                                                  # noqa: E402
+import _reward_cache_values
 import typed_values                                             # noqa: E402
 
 TIERS = {"none": 0.0, "parses": 0.05, "typed": 0.10, "tests": 0.50, "proved-weak": 0.75, "proved": 1.0}
@@ -244,7 +245,7 @@ def drawn_tests(task: dict, entry: dict, n: int, rnd: random.Random) -> dict:
             skipped["reference did not answer"] += 1
             continue
         point = dict(points[0], args=list(zip(kinds, args)), expected=(ekind, value), char_expected=False)
-        checked = se.run_point(task, point)
+        checked = se.evaluate_point(task, point)
         verdict = checked["verdict"]
         if verdict == "type":
             skipped[checked["reason"]] += 1
@@ -322,7 +323,8 @@ def proof_input(task: dict) -> str:
 
 def score_input(entry: dict, promote_header: bool) -> str:
     """Bind cached CPU measurements to the reference, tests and extraction mode."""
-    return f"{int(promote_header)}:{spec_check.reference_input(entry)}"
+    encoded = _reward_cache_values.dumps(spec_check.reference_inputs(entry), sort_keys=True)
+    return f"{int(promote_header)}:{hashlib.sha256(encoded.encode()).hexdigest()}"
 
 
 class RewardCache:
@@ -337,7 +339,7 @@ class RewardCache:
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    row = typed_values.loads(line)
+                    row = _reward_cache_values.loads(line)
                     if row.get("proof_input") and row.get("proof"):
                         self.proofs[row["proof_input"]] = row["proof"]
                     version = row.get("version", 1)
@@ -378,7 +380,7 @@ class RewardCache:
         self.rows[key] = row
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as f:
-            f.write(typed_values.dumps(row) + "\n")
+            f.write(_reward_cache_values.dumps(row) + "\n")
 
 
 # ----------------------------------------------------------------- prover --

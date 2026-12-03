@@ -166,7 +166,6 @@ def generate(expected, endpoint, cache):
 
 def score(selection, expected, cache, out):
     import spec_check
-    import typed_values
     import spec_experiment as se
     import spec_first
 
@@ -191,7 +190,7 @@ def score(selection, expected, cache, out):
                                                       random.Random(100000 + item["case_index"]))
                 except Exception as error:
                     reference = {"status": "check raised: " + type(error).__name__}
-                detail["reference_prefilter"] = typed_values.json_record(reference)
+                detail["reference_prefilter"] = reference
                 if spec_first.reference_keeps(reference):
                     row = rows[item["arm"]][item["case_index"]]
                     row.update(tasks=[kept[0]["task"]], sources=[kept[0]["source"]], scores=[kept[0]["scores"]])

@@ -145,21 +145,24 @@ def _literal(value, like=None) -> str:
             return repr("".join(chr(c) for c in value))
         rows = like if isinstance(like, list) and like and all(isinstance(x, str) for x in like) else None
         return "[" + ", ".join(_literal(v, rows[0] if rows else None) for v in value) + "]"
-    return typed_values.literal_text(value)
+    return repr(value)
 
 
 def _test_of(entry: dict, point: dict) -> tuple[str, object] | None:
     """(the problem's own `fn(args) == expected` text, the expected Python value) for the test line that parses to
     this point, read from the entry's test lists; None when no line matches."""
     import ast
-    want = ([tuple(arg) for arg in point["args"]], tuple(point["expected"]))
+    try:
+        want = (json.dumps(point.get("args"), default=repr), json.dumps(point.get("expected"), default=repr))
+    except (TypeError, ValueError):
+        return None
     rec = entry.get("rec", {})
     for src in list(rec.get("test_list") or []) + list(rec.get("challenge_test_list") or []):
         try:
             parsed = mbpp_dfy.parse_assertion(src, strings=True, nested_strings=True)
         except Exception:                                       # noqa: BLE001
             continue
-        if not parsed.get("ok") or ([tuple(arg) for arg in parsed["args"]], tuple(parsed["expected"])) != want:
+        if not parsed.get("ok") or (json.dumps(parsed.get("args")), json.dumps(parsed.get("expected"))) != want:
             continue
         text = src.strip()
         text = text[len("assert "):] if text.startswith("assert ") else text
@@ -182,10 +185,14 @@ def call_text(entry: dict, point: dict) -> tuple[str, object]:
     def shown(k, v):
         if not typed_values.is_typed(k):
             try:
-                return _literal(typed_values.read_at(v, k))
-            except typed_values.Unreadable:
+                if k == "seq-of-seq":
+                    v = tuple(tuple(row) for row in v)
+                elif k == "seq":
+                    v = tuple(v)
+                return _literal(v)
+            except TypeError:
                 pass
-        return typed_values.literal_text(v)
+        return repr(v)
     args = ", ".join(shown(k, v) for k, v in point.get("args", []))
     ekind, evalue = point.get("expected", ["int", None])
     return f"{fn}({args}) == {shown(ekind, evalue)}", None

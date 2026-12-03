@@ -53,7 +53,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import loop_filter                                               # noqa: E402
-import typed_values
 import loop_locallm                                              # noqa: E402
 import rl_reward                                                 # noqa: E402
 import spec_experiment as se                                     # noqa: E402
@@ -245,7 +244,7 @@ def cmd_gate(a) -> int:
                      "source_id": row.get("source-id"), "description": row.get("vc-description", "")})
         decisions.append({"stem": stem, "kept": True})
     (out / "gated.jsonl").write_text("".join(json.dumps(k) + "\n" for k in kept), encoding="utf-8")
-    (out / "gate-decisions.jsonl").write_text("".join(typed_values.dumps(d) + "\n" for d in decisions), encoding="utf-8")
+    (out / "gate-decisions.jsonl").write_text("".join(json.dumps(d) + "\n" for d in decisions), encoding="utf-8")
     census = {"lifted": len(decisions), "kept": len(kept), "refused": dict(refused),
               "kept_by_source": dict(Counter(k["source"] for k in kept))}
     (out / "gate-census.json").write_text(json.dumps(census, indent=1), encoding="utf-8")
