@@ -99,6 +99,18 @@ def test_the_check_replays_every_step_and_says_reproduced():
     assert "does not establish that this specification is what was meant" in text
 
 
+@sandbox
+def test_a_shared_budget_verify_certificate_replays_its_exact_recorded_count():
+    program = (Path(__file__).parent / "flight" / "px4_max.t").read_text()
+    c = certificate.make(kind="verify", function="px4_max", shown={"program": program, "provers": list(ALL)},
+                         reference_python="def px4_max(a, b):\n    marker = 40961\n    return max(a, b)\n",
+                         tests=["assert px4_max(2, 3) == 3"], versions={})
+    for recorded, expected in [(201, certificate.OK), (202, certificate.BAD)]:
+        c["predicate"]["reference python compared inputs"] = recorded
+        report = certificate.check(c, prover=prover(lambda task: ALL))
+        assert results(report)["original"] == expected
+
+
 def test_a_prover_this_machine_lacks_is_named_and_never_counted():
     report = certificate.check(proved(), prover=prover(lambda t: ONLY_DAFNY))
     assert report["verdict"] == certificate.REPRODUCED and report["proved here"] == ["dafny"]

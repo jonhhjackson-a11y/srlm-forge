@@ -120,9 +120,9 @@ as yours does on every input tried and the provers prove it. Annotate the
 parameters (`int`, `bool`, `str`, and lists and tuples of them such as
 `list[int]` or `list[tuple[str, int]]`) or give examples with `--test`. The verdict names the
 proved `t` program and reports how many compared inputs your Python matched,
-including your examples. The comparison
-tries integers from the Python source and their neighbours alongside the
-ordinary draws. The two functions can differ on other inputs. On a desktop
+including your examples. The comparison keeps the ordinary draws and tries
+integers from the Python source and their neighbours with a separate draw budget.
+It reports how many literals or extra inputs it skipped and why. The two functions can differ on other inputs. On a desktop
 CPU a ten-line function took one and a half to four and a half minutes. It is
 not an easier way in than a question: on 111 held-out functions in one run it
 found a proved twin for 9, where `dawnr ask` showed an answer for 7 of the same

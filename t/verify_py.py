@@ -463,7 +463,7 @@ def _shown(text: str, task: dict, row: dict, proved: int, stage: dict, same: dic
             "behind the specification": {"tests passed": len(entry["points"]), "agrees with the Python on": a.get("draws"),
                                          "drawn inputs outside its requires": a.get("outside_requires", 0),
                                          "mutated outputs rejected": a.get("completeness")},
-            "same as yours on": same["inputs"], "python": gate.python_of(task, entry)}
+            "same as yours on": same["inputs"], "seeding": same.get("seeding", {}), "python": gate.python_of(task, entry)}
 
 
 def _reached(error: Exception, out: dict, before: dict | None = None) -> None:
@@ -523,7 +523,7 @@ def _by_answers(out: dict, entry: dict, function: dict, student, answers: int, m
             where = f" (`{same['first'][7:]}` is the program's answer, not yours)" if same.get("first") else ""
             _refuse(out, "answers", label, "same as the function",
                     same["why"] if same.get("abstained") else f"it does not answer as your function does{where}",
-                    inputs=same.get("inputs"), first=same.get("first"))
+                    inputs=same.get("inputs"), first=same.get("first"), seeding=same.get("seeding", {}))
             continue
         named = se.rename_task(copy.deepcopy(c["task"]), f"answer_{c['n']}__{fn}")
         row = prover([named], jobs).get(named["name"])
@@ -659,7 +659,7 @@ def _by_specification(out: dict, entry: dict, function: dict, student, specs: in
                 where = f" (`{same['first'][7:]}` is the t program's answer, not yours)" if same.get("first") else ""
                 _refuse(out, "specification", label, "same as the function",
                         same["why"] if same.get("abstained") else f"it does not answer as your function does{where}",
-                        inputs=same.get("inputs"), first=same.get("first"))
+                        inputs=same.get("inputs"), first=same.get("first"), seeding=same.get("seeding", {}))
                 continue
             named = se.rename_task(copy.deepcopy(task), f"answer_{out['bodies asked']}__{fn}")
             row = prover([named], jobs).get(named["name"])
@@ -697,6 +697,11 @@ def render(r: dict, drawn: bool = False) -> str:
         lines += ["", s["program"].rstrip(), "",
                   "Read the specification to decide whether it describes the function you intended. "
                   "The Python function can differ on other inputs."]
+    for record in ([s] if s else []) + r.get("stages", []):
+        seeding = record.get("seeding") or {}
+        for key in ("skipped literals", "skipped inputs"):
+            for reason, count in seeding.get(key, {}).items():
+                lines.append(f"Python comparison {key}: {count} ({reason}).")
     if r["refused"]:
         lines += ["", "Not used:"] + ["  " + x for x in r["refused"]]
     return "\n".join(lines)

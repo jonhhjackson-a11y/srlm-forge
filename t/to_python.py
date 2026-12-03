@@ -8,7 +8,8 @@
 What the provers prove is the `t` program. This writes the same program in Python and checks the translation, rather
 than proving the translator: every answer's Python is run beside `t`'s reference interpreter (t/interp.py, whose
 semantics every prover's lowering follows) on the question's own tests and on up to N inputs from the interpreter's
-bounded domain, including values around the Python's integer literals, that satisfy the program's `requires`.
+bounded domain that satisfy the program's `requires`. A second bounded pass adds inputs around the Python's integer
+literals. The comparison records how many inputs it adds and why it skips a literal or an input.
 The Python is shown only when every comparison agrees
 (differential testing: two implementations, the same inputs, any disagreement a bug; research receipt 3a0219b3d74f).
 Dafny's own Python backend is the other route (a verified compiler's output, verbose and needing Dafny's runtime);
@@ -44,11 +45,14 @@ Not translated (the answer keeps its `t` form only): a datatype the task does no
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import inspect
+import io
 import itertools
 import json
 import keyword
 import sys
+import tokenize
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1128,11 +1132,34 @@ def _comparison_constant(node):
     return _integer_literal(node)
 
 
-def _python_seeds(src: str, fn: str) -> tuple[list[int], dict]:
+def _seed_tree(src, skipped):
+    try:
+        return ast.parse(src)
+    except SyntaxError as why:
+        if "integer string conversion" not in why.msg:
+            raise
+    # A decimal can exceed the parent's parser limit while the sandbox can still load the file.
+    # Omit those tokens only in the tree used for sampling, so the other literals remain visible.
+    digits = sys.get_int_max_str_digits()
+    oversized = set()
+    tokens = []
+    for token in tokenize.generate_tokens(io.StringIO(src).readline):
+        if token.type == tokenize.NUMBER:
+            numeral = token.string.replace("_", "")
+            if len(numeral) > digits and numeral.isdecimal():
+                oversized.add(numeral)
+                # A float fits numeric patterns, including a signed case, and supplies no integer seed.
+                token = token._replace(string="0.0")
+        tokens.append(token)
+    skipped["integer digit limit"] += len(oversized)
+    return ast.parse(tokenize.untokenize(tokens))
+
+
+def _python_seeds(src: str, fn: str, max_integer: int | None, skipped: Counter) -> tuple[list[int], dict]:
     """Integer seeds and the argument positions the candidate directly compares with them."""
     try:
-        tree = ast.parse(src)
-    except (SyntaxError, ValueError, RecursionError):
+        tree = _seed_tree(src, skipped)
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
         return [], {}                                           # the sandbox reports whether the source loads
     function = next((d for d in tree.body if isinstance(d, ast.FunctionDef) and d.name == fn), None)
     params = {a.arg: i for i, a in enumerate(function.args.posonlyargs + function.args.args)} if function else {}
@@ -1152,21 +1179,25 @@ def _python_seeds(src: str, fn: str) -> tuple[list[int], dict]:
         elif (value := _integer_literal(node)) is not None:
             literals[value] = None
     values = bounds | literals
-    if values:
-        # The sandbox assertions carry decimal integer literals, including the neighbours.
-        try:
-            str(max(map(abs, values)) + 1)
-        except ValueError as why:
-            raise Uncarried("a Python integer boundary too large to write in a sandbox assertion") from why
-    return list(values), preferred
+    if max_integer is not None:
+        oversized = {v for v in values if abs(v) > max_integer}
+        if oversized:
+            skipped["integer digit limit"] += len(oversized)
+            values = {v: None for v in values if v not in oversized}
+            preferred = {p: [v for v in vs if v not in oversized] for p, vs in preferred.items()}
+    # Each draw stream reaches at most MAX_POINTS distinct inputs. Limit the ladders we materialize as well.
+    limit = interp.MAX_POINTS
+    preferred = {p: list(itertools.islice(dict.fromkeys(vs), limit)) for p, vs in preferred.items()}
+    selected = list(itertools.islice(values, limit))
+    omitted = len(values.keys() - set(selected).union(*preferred.values()))
+    if omitted:
+        skipped["draw limit"] = omitted
+    return selected, preferred
 
 
 def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: dict):
-    """Share the domain budget between ordinary draws and draws seeded with the Python's literals."""
+    """The mixed draws in their own bounded order, including any overlap with the ordinary domain."""
     ordinary = interp.domain(task, names, interp.MAX_POINTS)
-    if not literals:
-        yield from ordinary
-        return
     # Only the sampler sees these extra literals. Its typed ladders include their neighbours,
     # even in collections. Direct comparisons bring the relevant values to the front of each column.
     ladders = interp.ladders({"python literals": [{"int": v} for v in literals], **task})
@@ -1176,6 +1207,8 @@ def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: 
         if ty == "int" and i in preferred:
             column = tuple(dict.fromkeys([*interp._around(preferred[i]), *column]))
         columns.append(column)
+    if not all(columns):
+        return
     positions = [name for name, ty in names if ty == "int"]
     keys = [name for name, _ty in names]
     draws = [ordinary, (dict(zip(keys, row)) for row in interp._shell(columns, interp.MAX_POINTS))]
@@ -1199,76 +1232,158 @@ def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: 
                     return
 
 
+# Text for extra assertions stays bounded even when a small seed expands to a nested collection.
+_SEED_TEXT_LIMIT = 1 << 20
+
+
+def _seed_value_budget(values, max_integer, remaining):
+    """Bound expansion before converting shared interpreter values to Python lists and literal text."""
+    def charge(v):
+        nonlocal remaining
+        remaining -= 3
+        if remaining < 0:
+            raise interp.Budget("seed assertion size")
+        if type(v) is int:
+            if max_integer is not None and abs(v) > max_integer:
+                raise Uncarried("integer digit limit")
+            remaining -= v.bit_length() // 3 + 1
+        elif isinstance(v, interp.Pair):
+            charge(v.a)
+            charge(v.b)
+        elif isinstance(v, (tuple, frozenset, interp.Ctor, interp.MapV, interp.Tup)):
+            if isinstance(v, interp.Ctor):
+                items = v.args
+            elif isinstance(v, (interp.MapV, interp.Tup)):
+                items = v.items
+            else:
+                items = v
+            if len(items) > remaining:
+                raise interp.Budget("seed assertion size")
+            for part in items:
+                charge(part)
+        if remaining < 0:
+            raise interp.Budget("seed assertion size")
+    for value in values:
+        charge(value)
+    return remaining
+
+
 def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int = 200,
           per_test: int = 3, outside: int = 50) -> dict:
-    """Run the translation beside the interpreter, in the sandbox (t/py_sandbox.py), on the question's own tests,
-    on up to `n` admitted draws from the interpreter's domain enriched with Python literal boundaries, and on up to
-    `outside` that it excludes, which the Python must refuse with a ValueError.
-    {"agrees": bool, "inputs": N, "refused": M, "why"?, "first"?: the first assertion that did not pass}."""
+    """Compare ordinary draws, typed variants, examples and refusals first, then append distinct seeded probes.
+    Each pass admits up to n comparisons and outside refusals in at most MAX_POINTS draws. The seeding record counts
+    overlap, added checks and the reasons a literal or input could not be used."""
     import py_sandbox
     try:
         ins, out = _boundary_kinds(task, tests or [])
-        literals, preferred = _python_seeds(src, fn)
-    except Uncarried as why:                                    # nothing was written, so nothing is claimed
+    except Uncarried as why:
         return {"agrees": False, "abstained": True, "inputs": 0, "why": f"the comparison with your function cannot carry {why}"}
     names = [(p["name"], p["type"]) for p in task["params"]]
-    asserts, strict, refusals = [], [], []         # `asserts` as they read (`==`); `strict` is what runs (`_t_same`)
-    def one(env: dict) -> None:
-        heap: dict = {}
-        try:
-            got, refusal = _interp_result(task, env, heap)
-        except (interp.Undef, interp.Budget, RecursionError, ZeroDivisionError):
-            return
-        if refusal and len(refusals) < outside:
-            try:
-                refusals.append(f"assert _t_refuses({fn}, *{[_t_value_to_py(env[p], k) for (p, _t), k in zip(names, ins)]!r})")
-            except (ValueError, TypeError, OverflowError):
-                pass
-        if refusal or got is None:
-            return
-        try:
-            args = [_t_value_to_py(env[p], k) for (p, _t), k in zip(names, ins)]
-            want = _t_value_to_py(got, out)
-        except (ValueError, TypeError, OverflowError):
-            return                                            # not a value a Python caller could pass (a bad code point)
-        mods = interp.heap_mods(task)
-        if mods:
-            # SPEC.md "Heap (v1)": the call's result and each modified list's contents afterwards
-            idx = [i for i, (p, _t) in enumerate(names) if p in mods]
-            finals = [_t_value_to_py(heap[names[i][0]], "array") for i in idx]
-            asserts.append(f"assert _t_call_heap({fn}, {args!r}, {idx!r}) == ({want!r}, {finals!r})")
-            strict.append(f"assert _t_same(_t_call_heap({fn}, {args!r}, {idx!r}), ({want!r}, {finals!r}))")
-            return
-        asserts.append(f"assert {fn}(*{args!r}) == {want!r}")
-        strict.append(f"assert _t_same({fn}(*{args!r}), {want!r})")
+    mods = interp.heap_mods(task)
+    idx = [i for i, (name, _) in enumerate(names) if name in mods]
+    # The isolated sandbox interpreter uses the default decimal digit limit even if the parent disables its own.
+    sandbox_digits = getattr(sys.int_info, "default_max_str_digits", 0)
+    parent_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    digits = min((d for d in (sandbox_digits, parent_digits) if d), default=0)
+    max_integer = 10 ** digits - 1 if digits else None
+    remaining_text = _SEED_TEXT_LIMIT
 
-    for env in _comparison_inputs(task, names, literals, preferred):
-        if len(asserts) >= n:
+    def assertions(env, got, heap, refusal):
+        args = [_t_value_to_py(env[p], k) for (p, _), k in zip(names, ins)]
+        if refusal:
+            line = f"assert _t_refuses({fn}, *{args!r})"
+            return line, line
+        want = _t_value_to_py(got, out)
+        if idx:
+            finals = [_t_value_to_py(heap[names[i][0]], "array") for i in idx]
+            call, expected = f"_t_call_heap({fn}, {args!r}, {idx!r})", repr((want, finals))
+        else:
+            call, expected = f"{fn}(*{args!r})", repr(want)
+        return f"assert {call} == {expected}", f"assert _t_same({call}, {expected})"
+
+    def one(env, checks, refusals, refusal_slots, seeded=False):
+        """Append both forms of the assertion together, or return the reason the draw was skipped."""
+        nonlocal remaining_text
+        heap = {}
+        try:
+            if seeded:
+                available = _seed_value_budget(env.values(), max_integer, remaining_text)
+            got, refusal = _interp_result(task, env, heap)
+            if refusal and refusal_slots <= 0:
+                return "outside requires"
+            if not refusal and got is None:
+                return "no result"
+            if seeded:
+                _seed_value_budget(itertools.chain((got,), heap.values()), max_integer, available)
+            try:
+                shown, strict = assertions(env, got, heap, refusal)
+            except (ValueError, TypeError, OverflowError) as why:
+                return type(why).__name__
+            if seeded:
+                size = len(shown) + len(strict)
+                if size > remaining_text:
+                    return "seed assertion size"
+                remaining_text -= size
+            (refusals if refusal else checks).append((shown, strict))
+            return "refused" if refusal else "compared"
+        except interp.Undef:
+            return "undefined in t"
+        except (interp.Budget, Uncarried) as why:
+            return str(why)
+        except (ZeroDivisionError, RecursionError) as why:
+            return type(why).__name__
+        except Exception as why:
+            if not seeded:
+                raise
+            return type(why).__name__
+
+    checks, refusals, seen = [], [], {}
+    for env in interp.domain(task, names, interp.MAX_POINTS):
+        if len(checks) >= n:
             break
-        one(env)
+        seen[tuple(env.values())] = one(env, checks, refusals, outside - len(refusals))
+    ordinary = len(checks)
     if any(k.startswith("form:") for k in ins):
-        # A tuple's, a map's or a datatype's own domain is a few dozen values of 0, 1 and -1 (interp._ladder caps a
-        # product at PAIR_SHELL), so a function that differs where a component is 2, or a string is two long, would not
-        # be met. The tests' own inputs, and each with one part replaced, are compared as well.
         for env in _example_inputs(task, tests or [], ins):
-            one(env)
-    if not asserts and any(k.startswith("form:") for k in ins + [out]):
-        # the tests alone say nothing about a function that is the person's own: with no input of the program's domain
-        # written as the function's Python values there is nothing to compare, and "agrees" would be a claim from nothing
-        return {"agrees": False, "abstained": True, "inputs": 0,
-                "why": "no input of the program's domain could be written as the values your function takes"}
-    # The person's own examples are run in their written forms: `assert f(x) == v` runs as `assert _t_same(f(x), v)`, so
-    # a function that passes its own example only because 1 == True (or 1 == 1.0, or a list for a tuple's subclass)
-    # does not count as agreeing.
-    own = [t.strip() for t in tests or [] if t.strip()]
-    asserts += own
-    strict += [_strict_example(t) for t in own]
-    if not asserts:
-        return {"agrees": False, "inputs": 0, "why": "no input to check on"}
-    r = py_sandbox.run_tests(src + _REFUSES, strict + refusals, per_test=per_test)
-    ok = r.get("status") == "ran" and bool(r.get("all_pass"))
-    if ok:
-        return {"agrees": True, "inputs": len(asserts), "refused": len(refusals)}
-    first = next((a for a, v in zip(asserts + refusals, r.get("verdicts") or []) if v != "pass"), None)
-    return {"agrees": False, "inputs": len(asserts), "refused": len(refusals), "why": json.dumps(r)[:300],
-            **({"first": first} if first else {})}
+            result = one(env, checks, refusals, outside - len(refusals))
+            seen.setdefault(tuple(env.values()), result)
+    examples = [t.strip() for t in tests or [] if t.strip()]
+    extra, extra_refusals = [], []
+    skipped_inputs, skipped_literals = Counter(), Counter()
+    literals, preferred = _python_seeds(src, fn, max_integer, skipped_literals)
+    overlap = attempts = mixed_refusals = 0
+    mixed = ordinary
+    if literals and n > 0:
+        mixed = 0
+        for env in _comparison_inputs(task, names, literals, preferred):
+            if mixed >= n:
+                break
+            attempts += 1
+            key = tuple(env.values())
+            result = seen.get(key)
+            if result in ("compared", "refused"):
+                overlap += 1
+            elif result is None or (result == "outside requires" and mixed_refusals < outside):
+                result = one(env, extra, extra_refusals, outside - mixed_refusals, seeded=True)
+            if result not in ("compared", "refused"):
+                skipped_inputs[result] += 1
+            mixed += result == "compared"
+            mixed_refusals += result == "refused"
+    seeding = {"attempted": attempts, "already drawn": overlap, "added": len(extra), "refused": len(extra_refusals),
+               "skipped inputs": dict(skipped_inputs), "skipped literals": dict(skipped_literals)}
+    inputs = len(checks) + len(examples) + len(extra)
+    # A certificate with a shared draw budget records the mixed count plus typed variants and examples.
+    seeding["shared budget inputs"] = mixed + len(checks) - ordinary + len(examples)
+    report = {"inputs": inputs, "refused": len(refusals) + len(extra_refusals), "seeding": seeding}
+    if not checks and not extra and any(k.startswith("form:") for k in ins + [out]):
+        return dict(report, agrees=False, abstained=True, inputs=0,
+                    why="no input of the program's domain could be written as the values your function takes")
+    if not inputs:
+        return dict(report, agrees=False, why="no input to check on")
+    # Keep every ordinary call, including the person's examples and the refusal checks, in its original order.
+    pairs = checks + [(t, _strict_example(t)) for t in examples] + refusals + extra + extra_refusals
+    r = py_sandbox.run_tests(src + _REFUSES, [strict for _, strict in pairs], per_test=per_test)
+    if r.get("status") == "ran" and r.get("all_pass"):
+        return dict(report, agrees=True)
+    first = next((shown for (shown, _), v in zip(pairs, r.get("verdicts") or []) if v != "pass"), None)
+    return dict(report, agrees=False, why=json.dumps(r)[:300], **({"first": first} if first else {}))

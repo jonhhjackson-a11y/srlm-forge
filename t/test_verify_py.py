@@ -103,15 +103,18 @@ def test_a_function_that_fails_the_persons_own_example_is_said_before_any_model_
 
 @needs_sandbox
 def test_a_specification_then_a_body_that_answers_as_the_function_does_and_is_proved_is_shown():
-    entry, _ = verify_py.entry_for(function(), ["assert double(3) == 6", "assert double(0) == 0"])
+    f = function(DOUBLE + "def _spare(): return 0x1" + "0" * 4300 + "\n", "double")
+    entry, _ = verify_py.entry_for(f, ["assert double(3) == 6", "assert double(0) == 0"])
     model = student(SPEC, BODY)
-    r = verify_py.by_specification(entry, function(), model, specs=1, answers=1, prover=prover(lambda task: dict(ALL, lean="timeout / refuted")))
+    r = verify_py.by_specification(entry, f, model, specs=1, answers=1, prover=prover(lambda task: dict(ALL, lean="timeout / refuted")))
     s = r["shown"]
     assert s["proved by"] == 6 and s["undecided"] == ["lean"] and s["specification"] == ["ensures r == 2 * n"]
     assert s["same as yours on"] >= 10 and s["behind the specification"]["mutated outputs rejected"] == 1.0
     # the model was shown the function both times: first for the specification, then for the body
     assert all("def double(n: int) -> int:" in conversation[-1]["content"] for conversation in model.asked) and len(model.asked) == 2
     text = verify_py.render(r)
+    assert s["seeding"]["skipped literals"] == {"integer digit limit": 1}
+    assert "Python comparison skipped literals: 1 (integer digit limit)." in text
     headline = text.splitlines()[0]
     assert "t program proved by 6 of 7 provers" in headline
     assert f"Python `double` matched it on {s['same as yours on']} compared inputs" in headline

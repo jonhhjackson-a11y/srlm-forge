@@ -166,6 +166,7 @@ def from_verify(r: dict, function: dict, **kw) -> dict | None:
     made = make(kind="verify", function=r["fn"], tests=r.get("tests") or (), shown=s, reference_python=function["code"],
                 measured=s.get("behind the specification"), **kw)
     made["predicate"]["proved"]["subject"] = "program.t"
+    made["predicate"]["reference python sampling"] = "ordinary plus seeded"
     made["predicate"]["reference python compared inputs"] = s["same as yours on"]
     return made
 
@@ -345,9 +346,15 @@ def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = Non
                 r = {"agrees": False, "why": f"{type(error).__name__}: {error}"}
             if r.get("agrees"):
                 inputs = r["inputs"]
-                recorded = predicate.get("reference python compared inputs", inputs)
+                sampling = predicate.get("reference python sampling")
+                expected = r["seeding"]["shared budget inputs"] if sampling is None else inputs
+                recorded = predicate.get("reference python compared inputs", expected)
                 detail = f"the recorded Python matched the t program on {inputs} compared inputs"
-                if type(recorded) is int and recorded == inputs:
+                if sampling not in (None, "ordinary plus seeded"):
+                    step("original", BAD, f"unknown reference Python sampling method {sampling!r}")
+                elif type(recorded) is int and recorded == expected:
+                    if "reference python compared inputs" in predicate and recorded != inputs:
+                        detail += f", including the {recorded} recorded with the shared budget"
                     step("original", OK, detail)
                 else:
                     step("original", BAD, f"{detail}. The certificate records {recorded!r}")
