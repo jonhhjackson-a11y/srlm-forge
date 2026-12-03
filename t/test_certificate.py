@@ -334,3 +334,48 @@ def test_an_undecided_report_does_not_claim_the_specification_is_established():
     text = certificate.render(report)
     assert text.startswith("UNDECIDED HERE") and "What it establishes:" not in text
     assert "not established here" in text and "ensures r == sum_to(a, len(a))" in text
+
+
+@sandbox
+@pytest.mark.parametrize("marker, digits, depth, warnings", [
+    ("9" * 641, 640, 1000, "default"), ("40961", 4300, 180, "default"), ("40961", 4300, 1000, "error")
+], ids=["decimal-limit", "recursion-limit", "startup-warnings"])
+def test_verify_certificate_replays_the_recorded_count_under_other_python_settings(marker, digits, depth, warnings):
+    import os
+    import subprocess
+    import verify_py
+
+    program = "t 1\ntask pick(n: int) returns (r: int)\n  ensures r == n\n{\n r := n;\n}\n"
+    code = f"def pick(n):\n if n == {marker}: return n\n return n"
+    if depth < 1000:
+        code += "\nspare = " + "(" * 120 + "0" + ",)" * 120
+    if warnings == "error":
+        code += "\n" + r'unused = "\q"'
+    tests = ["assert pick(1) == 1"]
+    task = certificate.surface.parse(program)
+    entry = answer.entry_of("", tests, typed=True)
+    same = verify_py._compared(task, code, "pick", tests, entry)
+    assert same["agrees"] and same["inputs"] == 90, same
+    cert = certificate.from_verify({"fn": "pick", "tests": tests,
+                                    "shown": {"program": program, "provers": list(ALL), "same as yours on": same["inputs"]}},
+                                   {"code": code}, versions={})
+    script = """
+import json, sys, certificate, verify_py
+sys.set_int_max_str_digits(int(sys.argv[1]))
+sys.setrecursionlimit(int(sys.argv[2]))
+def prover(tasks, jobs):
+    return {t["name"]: {"dafny": "verified / refuted"} for t in tasks}
+statement = json.load(sys.stdin)
+p = statement["predicate"]
+entry = certificate.gate.entry_of("", p["tests"], typed=True)
+issued = verify_py._compared(certificate.surface.parse(p["program"]), p["reference python"], p["function"], p["tests"], entry)
+print(json.dumps([issued["inputs"], certificate.check(statement, prover=prover)]))
+"""
+    for salt, limit, recursion, warn in [("0", 4300, 1000, "default"), ("77", digits, depth, warnings)]:
+        run = subprocess.run([sys.executable, "-c", script, str(limit), str(recursion)], cwd=Path(__file__).parent,
+                             env=dict(os.environ, PYTHONHASHSEED=salt, PYTHONWARNINGS=warn), input=json.dumps(cert), text=True,
+                             capture_output=True, check=True)
+        issued_count, replay = json.loads(run.stdout)
+        assert issued_count == same["inputs"]
+        original = next(s for s in replay["steps"] if s["what"] == "original")
+        assert replay["verdict"] == certificate.REPRODUCED and "90 compared inputs" in original["detail"], original

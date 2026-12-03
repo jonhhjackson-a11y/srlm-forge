@@ -117,7 +117,7 @@ jobs:
           printf '%s\n' 'def largest(xs: list[int]) -> int:' '    best = xs[0]' '    for x in xs[1:]:' '        if x > best:' \
             '            best = x' '    return best' > largest.py
           rc=0; ~/.local/bin/dawnr verify largest.py --certificate largest.cert.json | tee verify.txt || rc=$?
-          [ "$rc" -le 1 ] && grep -Eq '^(VERIFIED|NOT VERIFIED):' verify.txt
+          [ "$rc" -le 1 ] && grep -Eq '^(MATCH|NO MATCH SHOWN):' verify.txt
           if [ -s largest.cert.json ]; then ~/.local/bin/dawnr check largest.cert.json | tee verify-check.txt; grep -q '^REPRODUCED:' verify-check.txt; fi
           ~/.local/bin/dawnr serve stop
 

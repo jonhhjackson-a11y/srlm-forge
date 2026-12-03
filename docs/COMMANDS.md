@@ -118,16 +118,21 @@ for a specification that holds at your function's own answers and then for a
 `t` program that meets it, and shows the pair only when that program answers
 as yours does on every input tried and the provers prove it. Annotate the
 parameters (`int`, `bool`, `str`, and lists and tuples of them such as
-`list[int]` or `list[tuple[str, int]]`) or give examples with `--test`. The verdict names the
+`list[int]` or `list[tuple[str, int]]`) or give examples with `--test`. The command prints `MATCH:` when it shows a twin
+and `NO MATCH SHOWN:` when it cannot show one. A match names the
 proved `t` program and reports how many compared inputs your Python matched,
 including your examples. The comparison keeps the ordinary draws and tries
 integers from the Python source and their neighbours with a separate draw budget.
+It draws them at integer positions inside collections, map keys and values,
+tuples and records as well as at integer parameters.
 It tries the selected function's boundaries first when it can identify a plain
 definition. A literal counts as probed when its exact integer occurs in a
 generated argument that ran, including inside a collection or in a refusal
 check. The report counts distinct mined integers, probed integers and skipped
 integers by reason, including the draw budget. If mining fails, it gives the
-reason and runs the ordinary comparison.
+reason and runs the ordinary comparison. Verify certificates record the sampling
+method and the comparison count. Issuance and replay run the measurements with
+the same integer conversion limit, recursion limit and hash seed.
 
 Seeding is a best effort to catch honest boundary mistakes. A trigger computed
 at run time or decoy literals inside the function can hide a wrong answer.

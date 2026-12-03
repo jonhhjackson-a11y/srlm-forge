@@ -71,10 +71,10 @@ import score_levels                                             # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import spec_first                                               # noqa: E402
 import spec_first_rows                                          # noqa: E402
-import spec_gate                                                # noqa: E402
 import surface                                                  # noqa: E402
 import to_python                                                # noqa: E402
 import typed_values                                             # noqa: E402
+import verify_evidence                                          # noqa: E402
 
 TEMPERATURE = 0.7
 EXAMPLES = 6                   # examples taken from the function when the person gives none
@@ -380,7 +380,7 @@ def _compared(task: dict, code: str, fn: str, tests: list[str], entry: dict) -> 
         return {"agrees": False, "abstained": True,
                 "why": f"the comparison with your function cannot carry {cannot} (t/to_python.py writes no Python "
                        "value of it as the tests do); the program was not compared with your function"}
-    return to_python.check(task, code, fn, tests, outside=0)
+    return verify_evidence.run("compare", task, code, fn, tests)
 
 
 # The stages a function can stop at, in the order it goes through them. A refusal line names its attempt (`answer 2`,
@@ -452,7 +452,7 @@ def _shown(text: str, task: dict, row: dict, proved: int, stage: dict, same: dic
             "behind the specification": {"tests passed": len(entry["points"]), "agrees with the Python on": a.get("draws"),
                                          "drawn inputs outside its requires": a.get("outside_requires", 0),
                                          "mutated outputs rejected": a.get("completeness")},
-            "same as yours on": same["inputs"], "seeding": same.get("seeding", {}), "python": gate.python_of(task, entry)}
+            "same as yours on": same["inputs"], "seeding": same.get("seeding", {}), "python": verify_evidence.run("translation", task, entry)}
 
 
 def _reached(error: Exception, out: dict, before: dict | None = None) -> None:
@@ -496,7 +496,7 @@ def _by_answers(out: dict, entry: dict, function: dict, student, answers: int, m
         _refuse(out, "answers", source, _gate_stage(reason), reason)
     for c in kept:
         label = f"answer {c['n']}"
-        v = spec_gate.judge(c["task"], entry, code)
+        v = verify_evidence.run("measure", c["task"], entry, code)
         out["candidates"].append({"source": label, "function": _held(v)})
         if not v["passes"]:
             a = v.get("agreement") or {}
@@ -606,7 +606,7 @@ def _by_specification(out: dict, entry: dict, function: dict, student, specs: in
                         scores=r["scores"])
     supported = []
     for k in kept:                                              # the function itself decides what a specification is worth
-        v = spec_gate.judge(k["task"], entry, code)
+        v = verify_evidence.run("measure", k["task"], entry, code)
         for judged in out["specifications"]:
             if judged["source"] == k["source"] and judged["verdict"] == "kept":
                 judged["function"] = _held(v)

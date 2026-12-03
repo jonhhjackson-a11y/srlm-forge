@@ -1196,7 +1196,62 @@ def _python_seeds(src, fn):
     return values, preferred, reason
 
 
-def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: dict):
+def _field_slots(parts, types, build, first, datatypes, active):
+    for i, (part, part_type) in enumerate(zip(parts, types)):
+        for fill in _integer_slots(part_type, part, first, datatypes, active):
+            yield lambda value, i=i, fill=fill: build(parts[:i] + (fill(value),) + parts[i + 1:])
+
+
+def _integer_slots(ty, base, first, datatypes, active=()):
+    """Yield a way to fill each integer leaf while keeping the other parts of this draw."""
+    if ty == "int":
+        yield lambda value: value
+        return
+    if ty in ("seq", "array", "set"):
+        ty = {"set" if ty == "set" else "seq": "int"}
+    if not isinstance(ty, dict):
+        return
+    (kind, inner), = ty.items()
+    if kind in ("seq", "set"):
+        parts = tuple(base) or (first(inner),)
+        types = (inner,) * len(parts)
+        build = tuple if kind == "seq" else frozenset
+    elif kind == "map":
+        # An empty container still has typed key and value positions for a singleton probe.
+        entries = base.items or ((first(inner[0]), first(inner[1])),)
+        parts = tuple(v for pair in entries for v in pair)
+        types = tuple(inner) * len(entries)
+        def build(items):
+            return interp.MapV.of(zip(items[::2], items[1::2]))
+    elif kind == "pair":
+        parts, types = (base.a, base.b), inner
+        def build(items):
+            return interp.Pair(*items)
+    elif kind == "tuple":
+        parts, types, build = base.items, inner, interp.Tup
+    elif kind == "datatype":
+        for ctor in datatypes[inner]["ctors"]:
+            name = ctor["name"]
+            types = [f["type"] for f in ctor.get("fields") or ()]
+            if name == base.ctor:
+                parts = base.args
+            elif inner not in active:
+                # A capped map or sequence can contain only the datatype's first constructor.
+                parts = tuple(first(t) for t in types)
+            else:
+                continue
+
+            def build(items, name=name):
+                return interp.Ctor(inner, name, items)
+
+            yield from _field_slots(parts, types, build, first, datatypes, (*active, inner))
+        return
+    else:
+        return
+    yield from _field_slots(parts, types, build, first, datatypes, active)
+
+
+def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: dict, scalar_only=False):
     """The mixed draws in their own bounded order, including any overlap with the ordinary domain."""
     ordinary = interp.domain(task, names, interp.MAX_POINTS)
     # Only the sampler sees these extra literals. Its typed ladders include their neighbours,
@@ -1210,16 +1265,30 @@ def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: 
         columns.append(column)
     if not all(columns):
         return
-    positions = [name for name, ty in names if ty == "int"]
     keys = [name for name, _ty in names]
-    draws = [ordinary, (dict(zip(keys, row)) for row in interp._shell(columns, interp.MAX_POINTS))]
-    if positions:
-        # In a wide call the Cartesian product can exhaust the budget before one argument reaches a seed.
-        # Try every boundary in each integer position while keeping the other drawn arguments together.
-        draws[0], bases = itertools.tee(ordinary)
-        boundaries = dict.fromkeys(interp._around(literals))
-        replacements = (base | {p: value} for base in bases for value in boundaries for p in positions)
-        draws.append(itertools.islice(replacements, interp.MAX_POINTS))
+    ordinary, bases = itertools.tee(ordinary)
+    boundaries = tuple(dict.fromkeys(interp._around(literals)))
+    datatypes = typed_values.datatypes_of(task)
+    first_values = {}
+
+    def first(ty):
+        key = repr(ty)
+        if key not in first_values:
+            first_values[key] = interp._ladder(ladders, ty)[0]
+        return first_values[key]
+
+    def replacements():
+        for base in bases:
+            positions = ((name, fill) for name, ty in names if not scalar_only or ty == "int"
+                         for fill in _integer_slots(ty, base[name], first, datatypes))
+            slots = list(itertools.islice(positions, interp.MAX_POINTS))
+            if slots:
+                for value in boundaries:
+                    for name, fill in slots:
+                        yield base | {name: fill(value)}
+
+    draws = [ordinary, (dict(zip(keys, row)) for row in interp._shell(columns, interp.MAX_POINTS)),
+             itertools.islice(replacements(), interp.MAX_POINTS)]
     seen = set()
     for group in itertools.zip_longest(*draws):
         for env in group:
@@ -1291,7 +1360,7 @@ def _empty_seeding():
             "mined literals": 0, "probed literals": 0, "skipped literals": {}}
 
 
-def _seed_comparisons(task, src, fn, names, n, outside, ordinary, seen, ordinary_checks, one):
+def _seed_comparisons(task, src, fn, names, n, outside, ordinary, seen, ordinary_checks, one, scalar_only):
     """Build the optional comparisons atomically. A mining failure keeps the entire ordinary run."""
     try:
         # The isolated sandbox uses the default digit limit even when the parent disables its own.
@@ -1330,7 +1399,7 @@ def _seed_comparisons(task, src, fn, names, n, outside, ordinary, seen, ordinary
                 observe(key, result)
         if literals and n > 0:
             mixed = mixed_refusals = 0
-            for env in _comparison_inputs(task, names, literals, preferred):
+            for env in _comparison_inputs(task, names, literals, preferred, scalar_only):
                 if mixed >= n:
                     budget_exhausted = True
                     break
@@ -1381,7 +1450,7 @@ def _unrun(report, reason):
 
 
 def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int = 200,
-          per_test: int = 3, outside: int = 50) -> dict:
+          per_test: int = 3, outside: int = 50, *, scalar_only=False) -> dict:
     """Compare ordinary draws, typed variants, examples and refusals first, then append distinct seeded probes.
     Each pass admits up to n comparisons and outside refusals in at most MAX_POINTS draws. The seeding record counts
     overlap, added checks and the reasons a literal or input could not be used."""
@@ -1457,7 +1526,7 @@ def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int 
             seen.setdefault(tuple(env.values()), result)
     examples = [t.strip() for t in tests or [] if t.strip()]
     extra, extra_refusals, mixed, seeding = _seed_comparisons(
-        task, src, fn, names, n, outside, ordinary, seen, itertools.chain(checks, refusals), one)
+        task, src, fn, names, n, outside, ordinary, seen, itertools.chain(checks, refusals), one, scalar_only)
     inputs = len(checks) + len(examples) + len(extra)
     # A certificate with a shared draw budget records the mixed count plus typed variants and examples.
     seeding["shared budget inputs"] = mixed + len(checks) - ordinary + len(examples)

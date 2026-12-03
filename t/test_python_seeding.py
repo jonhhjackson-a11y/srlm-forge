@@ -194,3 +194,44 @@ def test_closed_comparison_operands_use_the_integer_python_folds(capture, bound,
     r = to_python.check(identity("n"), f"def pick(n): return -1 if n == {bound} else n", "pick")
     counts(r)
     assert any(f"[{expected}]" in line for line in capture[0])
+
+
+@pytest.mark.skipif(not py_sandbox.available(), reason="needs Python sandbox")
+@pytest.mark.parametrize("decl, ty, condition, example, witness", [
+    ("", "map<int, int>", "40961 in m", "{}", "{40961: 0}"),
+    ("", "map<int, int>", "m.get(0) == 40961", "{}", "{0: 40961}"),
+    ("", "map<int, seq>", "40961 in m.get(0, [])", "{}", "{0: [40961]}"),
+    ("", "seq<map<int, int>>", "any(40961 in d for d in m)", "[{0: 0}]", "[{40961: 0}]"),
+    ("", "(int, bool, map<int, int>)", "40961 in m[2]", "(0, False, {})", "(0, False, {40961: 0})"),
+    ("datatype R = Row(a: int, b: int)\n", "R", "m[1] == 40961", "(0, 0)", "(0, 40961)"),
+    ("datatype Item = Text(s: seq) | Number(i: int)\n", "map<int, Item>", "m.get(0) == 40961",
+     "{0: []}", "{0: 40961}"),
+    ("", "set", "40961 in m", "{0}", "{40961}"),
+    ("", "seq<seq>", "any(40961 in row for row in m)", "[[0]]", "[[40961]]"),
+    ("", "array", "40961 in m", "[0]", "[40961]"),
+])
+def test_seed_reaches_each_typed_integer_position(decl, ty, condition, example, witness):
+    task = surface.parse(decl + f"t 1\ntask pick(m: {ty}) returns (r: int)\n  ensures true\n{{\n r := 0;\n}}\n")
+    src = f"def pick(m): return int({condition})"
+    assert py_sandbox.run_tests(src, [f"assert pick({witness}) == 1"])["all_pass"]
+    r = to_python.check(task, src, "pick", [f"assert pick({example}) == 0"], n=20000)
+    s = counts(r)
+    assert r.get("first") and not r["agrees"] and s["probed literals"] >= 1, r
+    assert s["attempted"] <= to_python.interp.MAX_POINTS
+
+
+@pytest.mark.skipif(not py_sandbox.available(), reason="needs Python sandbox")
+@pytest.mark.parametrize("ty, cond, example", [
+    ("seq", "len(m) >= 2 and m[1] == markers[-1]", "[0]"),
+    ("array", "len(m) >= 2 and m[1] == markers[-1]", "[0]"),
+    ("set", "markers[-1] in m", "{0}"),
+    ("seq<seq>", "any(markers[-1] in row for row in m)", "[[0]]"),
+    ("(bool, int)", "m[1] == markers[-1]", "(False, 0)"),
+])
+def test_later_literals_reach_integer_positions_beyond_the_alphabet_cutoff(ty, cond, example):
+    task = surface.parse(f"t 1\ntask pick(m: {ty}) returns (r: int)\n  ensures true\n{{\n r := 0;\n}}\n")
+    markers = tuple(range(41000, 41080, 4))
+    src = f"def pick(m):\n markers = {markers}\n return int({cond})"
+    r = to_python.check(task, src, "pick", [f"assert pick({example}) == 0"], n=20000)
+    counts(r)
+    assert r.get("first") and not r["agrees"], r

@@ -328,3 +328,53 @@ def test_examples_taken_from_a_function_of_tuples_are_written_with_tuples():
                       "    return [x for r in rows for x in r] + [sep[1]]\n")
     assert verify_py.drawn_tests(nested)[0] == "assert flat(((1, 2), (3, 4)), ('ab', 0)) == [1, 2, 3, 4, 0]"
 
+
+
+@needs_sandbox
+@pytest.mark.parametrize("reply, status", [(BODY, 0), ("no answer", 1)], ids=["match", "no-match"])
+def test_install_workflow_accepts_the_verdict_the_command_prints(reply, status, tmp_path, monkeypatch, capsys):
+    import shlex
+    import subprocess
+
+    source = tmp_path / "double.py"
+    source.write_text(DOUBLE)
+    verify = verify_py.verify
+    monkeypatch.setattr(verify_py, "verify", lambda entry, f, model, *args, **kw:
+                        verify(entry, f, student(reply), 1, 1, prover=prover(lambda task: ALL), whole=1))
+    monkeypatch.setattr(verify_py.python_beside, "api_decode", lambda *a, **k: None)
+    assert verify_py.main(["--student", "offline", "--file", str(source)]) == status
+    output = capsys.readouterr().out
+    (tmp_path / "verify.txt").write_text(output)
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/install-smoke.yml"
+    matcher, = [line[line.index("grep "):] for line in workflow.read_text().splitlines()
+                if "grep " in line and "verify.txt" in line]
+    assert subprocess.run(shlex.split(matcher), cwd=tmp_path).returncode == 0, output
+
+
+@needs_sandbox
+@pytest.mark.parametrize("condition", ['__name__ == "__main__"', '"__main__" == __name__'])
+def test_module_guard_uses_the_name_bound_by_both_sandbox_runners(condition):
+    code = ('def pick(n): return __name__\n' + f'if {condition}:\n pick = None\n'
+            'else:\n settings = 3\n')
+    assert py_sandbox.run_tests(code, ['assert pick(0) == "solution"'])["all_pass"]
+    with py_sandbox.Session(code, "pick") as session:
+        assert session.call([0]) == "solution"
+    assert verify_py.read_function(code)["fn"] == "pick"
+
+
+@pytest.mark.parametrize("prefix, tail", [
+    ("__name__ = '__main__'\n", "if __name__ == '__main__': pick = None"),
+    ("def spare(a=(__name__ := '__main__')): pass\n", "if '__main__' == __name__: pick = None"),
+    ("", "if __name__ == '__main__': pass\nelse: pick = None"),
+    ("", "if __name__ == '__main__': pass\nelse: __name__ = '__main__'\nif __name__ == '__main__': pick = None"),
+    ("", "if flag: pick = None"),
+])
+def test_a_possible_binding_in_an_executed_suite_stays_unresolved(prefix, tail):
+    with pytest.raises(verify_py.Refused):
+        verify_py.read_function(prefix + "def pick(n): return n\n" + tail, "pick")
+
+
+def test_passive_statements_and_dead_suites_preserve_the_module_binding():
+    code = ("if False: __name__ = '__main__'\ndef pick(n): return n\n"
+            "global unused\nunused: int\nwhile False: pick = None\nfor unused in (): pick = None\nassert True\nif True:\n if __name__ == '__main__': pick = None\n")
+    assert verify_py.read_function(code, "pick")["fn"] == "pick"

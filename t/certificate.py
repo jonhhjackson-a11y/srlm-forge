@@ -69,6 +69,7 @@ import spec_gate                                                # noqa: E402
 import spec_given                                               # noqa: E402
 import surface                                                  # noqa: E402
 import to_python                                                # noqa: E402
+import verify_evidence                                          # noqa: E402
 
 STATEMENT = "https://in-toto.io/Statement/v1"
 PREDICATE = "urn:dawnr:certificate:v1"
@@ -166,7 +167,7 @@ def from_verify(r: dict, function: dict, **kw) -> dict | None:
     made = make(kind="verify", function=r["fn"], tests=r.get("tests") or (), shown=s, reference_python=function["code"],
                 measured=s.get("behind the specification"), **kw)
     made["predicate"]["proved"]["subject"] = "program.t"
-    made["predicate"]["reference python sampling"] = "ordinary plus seeded"
+    made["predicate"]["reference python sampling"] = "typed integer draws v1"
     made["predicate"]["reference python compared inputs"] = s["same as yours on"]
     return made
 
@@ -229,6 +230,13 @@ def _measured_again(predicate: dict, task: dict, entry: dict | None) -> tuple[st
 def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = None) -> dict:
     """Replay a certificate. {"verdict", "steps": [{"what", "result", "detail"}], "proved here": [...], ...}.
     `prover` has answer.prove's shape; `spec` is a specification the program must keep (read_spec's task)."""
+    if (isinstance(certificate, dict) and certificate.get("predicateType") == PREDICATE
+            and isinstance(certificate.get("predicate"), dict) and certificate["predicate"].get("kind") == "verify"):
+        return verify_evidence.run("replay", certificate, jobs, spec, prover=prover)
+    return _check(certificate, prover, jobs, spec)
+
+
+def _check(certificate, prover, jobs, spec):
     steps: list[dict] = []
     out = {"verdict": FAILED, "steps": steps, "proved here": [], "function": None, "specification": []}
 
@@ -341,16 +349,17 @@ def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = Non
             step("original", SKIPPED, f"the recorded function only runs in a sandbox, and {py_sandbox.why_unavailable()}")
         else:
             try:
-                r = to_python.check(task, predicate.get("reference python") or "", predicate.get("function"), tests, outside=0)
+                sampling = predicate.get("reference python sampling")
+                r = to_python.check(task, predicate.get("reference python") or "", predicate.get("function"), tests,
+                                    outside=0, scalar_only=sampling in (None, "ordinary plus seeded"))
             except Exception as error:                          # noqa: BLE001
                 r = {"agrees": False, "why": f"{type(error).__name__}: {error}"}
             if r.get("agrees"):
                 inputs = r["inputs"]
-                sampling = predicate.get("reference python sampling")
                 expected = r["seeding"]["shared budget inputs"] if sampling is None else inputs
                 recorded = predicate.get("reference python compared inputs", expected)
                 detail = f"the recorded Python matched the t program on {inputs} compared inputs"
-                if sampling not in (None, "ordinary plus seeded"):
+                if sampling not in (None, "ordinary plus seeded", "typed integer draws v1"):
                     step("original", BAD, f"unknown reference Python sampling method {sampling!r}")
                 elif type(recorded) is int and recorded == expected:
                     if "reference python compared inputs" in predicate and recorded != inputs:

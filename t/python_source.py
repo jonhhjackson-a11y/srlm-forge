@@ -49,6 +49,55 @@ def _leaves_binding(stmt, name):
     return isinstance(stmt, ast.Pass) or (isinstance(stmt, ast.Expr) and _passive(stmt.value))
 
 
+def _active_suite(stmt, solution_name):
+    """Resolve tests whose truth follows from a literal or the sandbox's initial module name."""
+    test = stmt.test
+    if isinstance(test, ast.Constant):
+        return stmt.body if test.value else stmt.orelse
+    if (solution_name and isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], (ast.Eq, ast.NotEq))):
+        left, right = test.left, test.comparators[0]
+        if isinstance(right, ast.Name):
+            left, right = right, left
+        if (isinstance(left, ast.Name) and left.id == "__name__" and isinstance(right, ast.Constant)
+                and type(right.value) is str):
+            equal = right.value == "solution"
+            return stmt.body if equal == isinstance(test.ops[0], ast.Eq) else stmt.orelse
+    return None
+
+
+def _module_statements(tree):
+    """Yield statements that can execute, tracking the names used to justify skipping a suite."""
+    pending = list(reversed(tree.body))
+    solution_name = plain_annotations = True
+    while pending:
+        stmt = pending.pop()
+        if isinstance(stmt, ast.If):
+            suite = _active_suite(stmt, solution_name)
+            if suite is not None:
+                pending.extend(reversed(suite))
+                continue
+        if isinstance(stmt, ast.While) and isinstance(stmt.test, ast.Constant) and not stmt.test.value:
+            pending.extend(reversed(stmt.orelse))
+            continue
+        if isinstance(stmt, ast.For) and isinstance(stmt.iter, (ast.List, ast.Tuple)) and not stmt.iter.elts:
+            pending.extend(reversed(stmt.orelse))
+            continue
+        if isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.Constant) and stmt.test.value:
+            continue
+        if isinstance(stmt, ast.Global):
+            continue
+        if (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+                and plain_annotations and _passive(stmt.annotation)):
+            # A simple annotation writes the module's annotation dictionary. Its optional value binds the name.
+            if stmt.value is None:
+                continue
+            stmt = ast.Assign(targets=[stmt.target], value=stmt.value)
+        yield stmt
+        solution_name = solution_name and _leaves_binding(stmt, "__name__")
+        plain_annotations = plain_annotations and _leaves_binding(stmt, "__annotations__")
+
+
 def select_function(tree, name=None, entry=False):
     """Return the selected definition and the module definitions used to display its local helpers."""
     defs = {d.name: d for d in tree.body if isinstance(d, ast.FunctionDef)}
@@ -68,7 +117,11 @@ def select_function(tree, name=None, entry=False):
     node = defs[name]
     if node.decorator_list:
         raise Unresolved(f"`{name}` has a decorator that can replace the function")
-    if not all(_leaves_binding(stmt, name) for stmt in tree.body[tree.body.index(node) + 1:]):
+    statements = _module_statements(tree)
+    for stmt in statements:
+        if stmt is node:
+            break
+    if not all(_leaves_binding(stmt, name) for stmt in statements):
         raise Unresolved(f"the reader cannot establish the final binding of `{name}` from the code after its definition")
     args = node.args
     if args.vararg or args.kwarg or args.kwonlyargs:
