@@ -12,11 +12,15 @@ and its reward is the furthest tier it reaches:
     typed        0.10   well formed: check_wf accepts it (t's type check)
     tests        0.50   every one of the problem's own assertions passes in t's interpreter,
                         and no drawn input separates it from the problem's reference solution
-    proved-weak  0.75   tests, and Dafny reads `verified / refuted` (real proved, twin refuted),
-                        and the specification is not contradicted by the problem's own
-                        solution or its own examples, and no lazy program satisfies it; but
-                        a wrong output (a mutation of the right one) also satisfies it
-    proved       1.00   the same with a specification no mutated output satisfies
+    proved-weak  0.75   clean proof with an unavailable comparison, no judged wrong output,
+                        or a rejection rate below the completeness threshold
+    proved       1.00   clean proof, and the specification agrees with the problem's reference
+                        solution on drawn inputs and pins down the answer
+
+Both proof tiers require the tests tier and a Dafny `verified / refuted` cell (real proved,
+twin refuted). A counterexample from the reference, the problem's examples, or the lazy-program
+check caps the reward at tests. A specification pins down the answer when spec_check.pins_down
+finds at least one judged wrong output and each measured family meets its rejection threshold.
 
 The drawn-input tests and the proved-weak tier were added after reading 99
 answers by hand (the inspection gate, t/RL-DESIGN-2026-09-26.md): without them
@@ -74,16 +78,8 @@ PROOF_KERNEL = "dafny"
 CLEAN = "verified / refuted"
 SPEC_DRAWS = 50
 DRAWN_TESTS = 50
-# Bumped whenever local_signals changes what it measures: a cached row of another
-# version is re-graded (its proof is cheap to redo, run_par caches verdicts).
-REWARD_VERSION = 4
-# 4: `weak` also covers an agreeing specification where no wrong answer was judged (`pins_down` is True only when one
-# was judged and met the floor); version 3 read that as not weak, so `ensures true` earned the top tier.
-# 3 (2026-10-01): `weak` is the gate's own rule, spec_check.complete() is False (both mutant families,
-# near outputs and other inputs' answers, rejected at least 60% of the time: SAFE arXiv:2410.15756), where
-# version 2 read spec_check's `weak` (any near-output mutant accepted: stricter on that family, blind to the
-# other). The top tier now pays what the gate counts. The header promotion of spec_experiment.extract_tag
-# is available, so a reward grades an answer as its measurement does.
+# Regrade cached signals when the measurements or the reward rules change.
+REWARD_VERSION = 5
 SPLIT = HERE / "out" / "loop" / "split-v5.json"
 
 
@@ -185,7 +181,7 @@ def local_signals(task_id: int, reply: str, entry: dict, spec_seed: int = 1, pro
         out["drawn"] = drawn_tests(task, entry, DRAWN_TESTS, random.Random(spec_seed))
         spec = spec_check.check_task(task, entry, SPEC_DRAWS, random.Random(spec_seed))
         out["spec"] = {k: spec[k] for k in ("status", "draws", "completeness", "cross_completeness") if k in spec}
-        out["spec"]["weak"] = spec.get("status") == "agrees" and not spec_check.pins_down(spec)
+        out["spec"]["weak"] = not spec_check.pins_down(spec)
         out["spec_points"] = spec_check.check_points(task, entry)
         out["exploit"] = spec_check.exploit(task, entry).get("exploited_by")
     return out
@@ -292,10 +288,8 @@ def tests_ok(sig: dict) -> bool:
 
 
 def spec_ok(sig: dict) -> bool:
-    """The specification is not shown wrong: not contradicted by the problem's
-    reference solution on drawn inputs, not false at one of its own examples,
-    and not satisfied by a lazy program that answers wrongly. "no reference" /
-    "cannot draw" are not evidence against it and pass."""
+    """True when the reference, examples, and lazy-program checks find no counterexample.
+    An unavailable reference comparison leaves a clean proof eligible for proved-weak."""
     if sig.get("spec", {}).get("status") == "disagrees":
         return False
     sp = sig.get("spec_points", {})
@@ -315,7 +309,10 @@ def tier(sig: dict, proof: str | None = None) -> str:
     if not tests_ok(sig):
         return "typed"
     if proof == CLEAN and spec_ok(sig):
-        return "proved-weak" if sig.get("spec", {}).get("weak") else "proved"
+        spec = sig.get("spec", {})
+        if spec.get("status") == "agrees" and spec.get("weak") is False:
+            return "proved"
+        return "proved-weak"
     return "tests"
 
 
@@ -324,8 +321,7 @@ def reward(sig: dict, proof: str | None = None) -> float:
 
 
 def needs_proof(sig: dict) -> bool:
-    """Only an answer that passes its tests and whose spec is not already shown
-    wrong can reach the top tier, so only those go to the prover."""
+    """Ask the prover when a clean cell can earn either proof tier."""
     return sig.get("stage") == "task" and tests_ok(sig) and spec_ok(sig)
 
 
