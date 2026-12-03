@@ -114,7 +114,8 @@ class SampleGateTests(unittest.TestCase):
             with self.subTest(status=status):
                 ev = evidence(s)
                 next(iter(ev.values())).update(status=status, draws=0)
-                self.assertEqual(dataset.positive_rejection(s, ev, "v5"), "spec-not-agrees")
+                reason = "spec-not-agrees" if status == "disagrees" else "spec-unchecked"
+                self.assertEqual(dataset.positive_rejection(s, ev, "v5"), reason)
                 self.assertEqual(dataset.positives_of([s], results=ev, pool_name="v5"), [])
 
     def test_seven_means_exact_named_clean_kernels(self):

@@ -175,18 +175,19 @@ def keep_witnesses(old: dict, new: dict) -> dict:
 def complete(result: dict, floor: float = MIN_COMPLETENESS) -> bool | None:
     """Does an agreeing specification also pin the answer down? False when either mutant family
     measured (outputs near the right one; other inputs' answers) is rejected less than `floor` of
-    the time, True when every family measured clears it, None when no mutant was judged.
+    the time, True when every reported rate clears it, None when a usable measurement is missing.
 
     None is not a pass. A specification none of whose wrong answers could be judged (`ensures true` on a task whose
     answer has no mutant, or every wrong answer undefined) has shown nothing about pinning the answer down, so a gate,
     a score or a reward asks `pins_down` (True only) and never reads None as "not failing"; `no_wrong_answer_judged`
     names the case."""
     shares = [result[k] for k in ("completeness", "cross_completeness") if result.get(k) is not None]
-    if any(type(x) not in (float, int) or not 0 <= x <= 1 for x in shares):
+    valid = [x for x in shares if type(x) in (float, int) and 0 <= x <= 1]
+    if any(x < floor for x in valid):
+        return False
+    if not valid or len(valid) != len(shares):
         return None
-    if not shares:
-        return None
-    return all(x >= floor for x in shares)
+    return True
 
 
 def pins_down(result: dict, floor: float = MIN_COMPLETENESS) -> bool:
@@ -205,39 +206,54 @@ MIN_DRAWS = 10
 MIN_DOMAIN = 0.5
 
 
-def domain(result: dict) -> float | None:
-    """Share of answered draws demonstrated inside the domain, when both counts are known."""
-    inside, outside = result.get("draws"), result.get("outside_requires")
-    unjudged = result.get("unjudged_draws")
+def _domain_bounds(result: dict) -> tuple[float, float] | None:
+    """Bound the admitted share when an unjudged call may be inside or outside the domain."""
+    inside, outside, unjudged = (result.get(k) for k in ("draws", "outside_requires", "unjudged_draws"))
     counts = (inside, outside, unjudged)
-    if any(type(count) is not int or count < 0 for count in counts):
+    if any(type(n) is not int or n < 0 for n in counts) or not sum(counts):
         return None
-    answered = sum(counts)
-    return inside / answered if answered else None
+    total = sum(counts)
+    return inside / total, (inside + unjudged) / total
 
 
-def draw_refusal(result: dict, minimum: int, floor: float) -> str | None:
-    """Apply the draw, coverage and mutant floors to one measured input population."""
+def domain(result: dict) -> float | None:
+    """Share of answered draws demonstrated inside the domain, when the counts are known."""
+    bounds = _domain_bounds(result)
+    return bounds[0] if bounds is not None else None
+
+
+def draw_assessment(result: dict, minimum: int, floor: float) -> tuple[bool | None, str | None]:
+    """Report support, a measured failure, or an incomplete measurement for a draw population."""
     inside = result.get("draws")
+    bounds = _domain_bounds(result)
+    if bounds is not None:
+        total = inside + result["outside_requires"] + result["unjudged_draws"]
+        if total >= minimum and bounds[1] < MIN_DOMAIN:
+            return False, "spec-insufficient-domain"
     if type(inside) is not int or inside <= 0:
-        return "spec-no-valid-draws"
+        return None, "spec-no-valid-draws"
     if inside < minimum:
-        return "spec-agrees-on-too-few-draws"
-    coverage = domain(result)
-    if coverage is None or coverage < MIN_DOMAIN:
-        return "spec-insufficient-domain"
+        return None, "spec-agrees-on-too-few-draws"
     measured = complete(result, floor)
+    if measured is False:
+        return False, "spec-too-weak"
+    if bounds is None or bounds[0] < MIN_DOMAIN:
+        return None, "spec-domain-unmeasured"
     if measured is None:
-        return "spec-no-wrong-answer-judged"
-    if not measured:
-        return "spec-too-weak"
-    return None
+        return None, "spec-no-wrong-answer-judged"
+    return True, None
 
 
 def admission(result: dict, floor: float = MIN_COMPLETENESS, *, require_larger: bool = False) -> str | None:
-    """Return the missing or contrary evidence, or None for a supported specification."""
-    if result.get("status") != "agrees":
+    """Require ordinary agreement, tested reference, example and domain coverage, an exploit check
+    and measured mutant rejection. A larger-input failure vetoes admission. Only require_larger
+    asks for a usable larger measurement when those probes are inconclusive."""
+    if result.get("reference_tests") == "reference does not reproduce its tests":
+        return "spec-reference-failed"
+    if result.get("status") == "disagrees":
         return "spec-not-agrees"
+    if result.get("status") != "agrees":
+        return "spec-unchecked"
     if result.get("reference_tests") != "pass":
         return "spec-reference-unchecked"
     if result.get("ambiguous"):
@@ -248,30 +264,20 @@ def admission(result: dict, floor: float = MIN_COMPLETENESS, *, require_larger: 
         return "spec-contradicts-example"
     if result.get("over_constrained"):
         return "spec-refuses-every-example"
+    if result.get("points_excluded"):
+        return "spec-examples-excluded"
     total, held = result.get("points_total"), result.get("points_held")
     if (type(total) is not int or total <= 0 or type(held) is not int or held != total
             or any(type(result.get(k)) is not int or result[k] != 0 for k in ("points_failed", "points_excluded"))):
-        return "spec-examples-unchecked-or-excluded"
+        return "spec-examples-unchecked"
     if "exploited_by" not in result:
         return "spec-exploit-unchecked"
     floor = max(MIN_COMPLETENESS, floor)
-    refusal = draw_refusal(result, MIN_DRAWS, floor)
+    _, refusal = draw_assessment(result, MIN_DRAWS, floor)
     if refusal:
         return refusal
-    if require_larger or "larger" in result:
-        larger = result.get("larger")
-        if not isinstance(larger, dict):
-            return "spec-larger-unmeasured"
-        draws, excluded = larger.get("draws"), larger.get("outside_requires")
-        if larger.get("status") != "disagrees" and (type(draws) is not int or type(excluded) is not int or excluded < 0):
-            return "spec-larger-unmeasured"
-        reason = larger_reason(larger, floor, result)
-        if reason:
-            return reason
-        if larger.get("status") != "agrees":
-            return "spec-larger-unmeasured"
-        return draw_refusal(larger, MIN_LARGER, floor)
-    return None
+    supported, refusal = larger_assessment(result.get("larger"), floor, result)
+    return refusal if supported is False or require_larger else None
 
 
 def draw(kind: str, rnd: random.Random, like=None, strings: bool = False):
@@ -411,32 +417,38 @@ def caps_size(task: dict) -> bool:
     return walk(task.get("requires", []))
 
 
-def _admitted(result: dict) -> float | None:
-    inside, outside = result.get("draws", 0) or 0, result.get("outside_requires", 0) or 0
-    return inside / (inside + outside) if inside + outside else None
+def larger_assessment(larger: dict | None, floor: float = MIN_COMPLETENESS,
+                      ordinary: dict | None = None) -> tuple[bool | None, str | None]:
+    """Distinguish a usable larger comparison, an observed failure and insufficient evidence."""
+    unknown = None, "spec-larger-unmeasured"
+    if not isinstance(larger, dict):
+        return unknown
+    status = larger.get("status")
+    if status == "disagrees":
+        return False, "the specification is false at the solution's answer on an input larger than the examples"
+    outside = larger.get("outside_requires")
+    if larger.get("requires_caps_size") and type(outside) is int and outside >= 0:
+        bounds = _domain_bounds(larger)
+        if status == "no valid draws" and outside >= MIN_LARGER and bounds == (0.0, 0.0):
+            return False, "the requires closes off inputs larger than the examples"
+        before = _domain_bounds(ordinary or {})
+        if (status == "agrees" and bounds is not None and before is not None
+                and larger["draws"] + outside >= MIN_LARGER and bounds[1] < LARGER_DOMAIN_RATIO * before[0]):
+            return False, "the requires closes off inputs larger than the examples"
+    if status not in ("agrees", "no valid draws"):
+        return unknown
+    supported, why = draw_assessment(larger, MIN_LARGER, floor)
+    if why == "spec-too-weak":
+        return False, "the specification says too little about inputs larger than the examples"
+    if supported is None or (supported and status != "agrees"):
+        return unknown
+    return supported, why
 
 
-def larger_reason(larger: dict | None, floor: float = 0.6, ordinary: dict | None = None) -> str | None:
-    """Why a specification that stands on inputs the size of the examples does not stand on larger ones
-    (`larger_inputs`'s result); None when it does, when it was not measured, or when too few larger inputs could be
-    judged to say. `ordinary` is the same check's result on the ordinary draws, for the `requires` (above)."""
-    if not larger:
-        return None
-    if larger.get("status") == "disagrees":
-        return "the specification is false at the solution's answer on an input larger than the examples"
-    if (larger.get("status") == "no valid draws" and larger.get("requires_caps_size")
-            and (larger.get("outside_requires") or 0) >= MIN_LARGER):
-        return "the requires closes off inputs larger than the examples"      # it admitted none of them
-    if larger.get("status") != "agrees":
-        return None
-    inside, outside = larger.get("draws", 0) or 0, larger.get("outside_requires", 0) or 0
-    if larger.get("requires_caps_size") and inside + outside >= MIN_LARGER:
-        before = _admitted(ordinary) if ordinary else None
-        if _admitted(larger) < LARGER_DOMAIN_RATIO * (before if before is not None else 1.0):
-            return "the requires closes off inputs larger than the examples"
-    if inside >= MIN_LARGER and complete(larger, floor) is False:
-        return "the specification says too little about inputs larger than the examples"
-    return None
+def larger_reason(larger: dict | None, floor: float = MIN_COMPLETENESS, ordinary: dict | None = None) -> str | None:
+    """Return a reason only for an observed failure on larger inputs."""
+    supported, reason = larger_assessment(larger, floor, ordinary)
+    return reason if supported is False else None
 
 
 _LARGER_KEEP = ("status", "draws", "outside_requires", "unjudged_draws", "completeness", "cross_completeness", "mutants_rejected",
@@ -447,7 +459,12 @@ _LARGER_KEEP = ("status", "draws", "outside_requires", "unjudged_draws", "comple
 def larger_inputs(task: dict, entry: dict, seed, n: int = LARGER_DRAWS, oracle=None) -> dict:
     """The check on `n` inputs larger than the examples, from a generator of its own (seeded by `seed`), so asking
     for it moves no other draw. What a verdict stores under "larger"."""
-    r = check_task(task, entry, n, random.Random(f"larger:{seed}"), oracle=oracle, drawer=beyond_drawer(len(task["params"])))
+    try:
+        r = check_task(task, entry, n, random.Random(f"larger:{seed}"), oracle=oracle,
+                       drawer=beyond_drawer(len(task["params"])))
+    except Exception as error:
+        # Keep a failed probe local to the larger population so the ordinary evidence survives.
+        return {"status": f"not measured ({type(error).__name__})"}
     return {**{k: r[k] for k in _LARGER_KEEP if k in r}, "requires_caps_size": caps_size(task)}
 
 

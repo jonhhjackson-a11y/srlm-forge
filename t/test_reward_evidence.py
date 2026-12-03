@@ -184,3 +184,88 @@ class Evidence(unittest.TestCase):
         larger = {"status": "agrees", "draws": 10, "outside_requires": 50,
                   "unjudged_draws": 0, "completeness": 1.0}
         self.assertFalse(spec_gate.passes(checked(larger=larger)))
+
+    def test_square_with_bounded_reference_and_no_larger_answers(self):
+        source = "def square(x):\n if not 0 <= x <= 12: raise ValueError()\n return x*x"
+        entry = {"fn": "square", "rec": {"code": source, "test_list": ["assert square(6) == 36"]},
+                 "points": [{"args": [("int", 6)], "expected": ("int", 36)}]}
+        task = spec_check.surface.parse("t 1\ntask square(x: int) returns (r: int)\n"
+                                        " requires 0 <= x and x <= 12\n ensures r == x*x\n{ r := x*x; }\n")
+        result = spec_check.comparison(task, entry, 50, random.Random(1))
+        self.assertIsNone(spec_check.admission(result), result)
+        result["larger"] = spec_check.larger_inputs(task, entry, 1, 60)
+        self.assertEqual(result["larger"]["status"], "no valid draws")
+        self.assertEqual(result["larger"]["outside_requires"], 0)
+        self.assertIsNone(spec_check.admission(result), result["larger"])
+        self.assertEqual(spec_check.admission(result, require_larger=True), "spec-larger-unmeasured")
+
+    def test_optional_and_required_larger_measurements(self):
+        sample = {"status": "agrees", "draws": 10, "outside_requires": 0,
+                  "unjudged_draws": 0, "completeness": 1.0}
+        for partial in (None, {}, {"status": "reference did not finish"},
+                        dict(sample, draws=2), dict(sample, completeness=None),
+                        *({k: v for k, v in sample.items() if k != field}
+                          for field in ("draws", "outside_requires", "unjudged_draws"))):
+            with self.subTest(partial=partial):
+                self.assertIsNone(spec_check.admission(checked(larger=partial)))
+                self.assertEqual(spec_check.admission(checked(larger=partial), require_larger=True),
+                                 "spec-larger-unmeasured")
+        for family in ("completeness", "cross_completeness"):
+            measured = dict(sample, completeness=None)
+            measured[family] = 0.7
+            self.assertIsNone(spec_check.admission(checked(larger=measured), require_larger=True))
+            measured[family] = 0.1
+            measured.pop("outside_requires")
+            self.assertIn("too little", spec_check.admission(checked(larger=measured)))
+        for bad in ({"status": "disagrees"}, dict(sample, outside_requires=40, completeness=None),
+                    {"status": "no valid draws", "draws": 0, "outside_requires": 30,
+                     "unjudged_draws": 0, "requires_caps_size": True}):
+            for required in (False, True):
+                self.assertIsNotNone(spec_check.admission(checked(larger=bad), require_larger=required))
+
+    def test_absent_core_measurements_keep_their_own_reasons(self):
+        for absent, failed in (({"unjudged_draws": None}, {"outside_requires": 99}),
+                               ({"points_excluded": None, "points_held": 2}, {"points_excluded": 1, "points_held": 2}),
+                               ({"reference_tests": "no reference"}, {"reference_tests": "reference does not reproduce its tests"}),
+                               ({"status": "cannot draw"}, {"status": "disagrees"}),
+                               ({"draws": None}, {"draws": 2}),
+                               ({"completeness": None}, {"completeness": 0.0})):
+            with self.subTest(absent=absent):
+                missing_reason = spec_check.admission(checked(**absent))
+                failure_reason = spec_check.admission(checked(**failed))
+                self.assertIsNotNone(missing_reason)
+                self.assertIsNotNone(failure_reason)
+                self.assertNotEqual(missing_reason, failure_reason)
+
+    def test_unjudged_draws_do_not_prove_domain_exclusion(self):
+        uncertain = checked(draws=10, unjudged_draws=40)
+        excluded = checked(draws=10, outside_requires=40)
+        self.assertIsNotNone(spec_check.admission(uncertain))
+        self.assertNotEqual(spec_check.admission(uncertain), spec_check.admission(excluded))
+        self.assertIsNone(spec_check.admission(checked(larger=uncertain)))
+        self.assertIsNotNone(spec_check.admission(checked(larger=excluded)))
+
+    def test_unjudged_capped_draws_do_not_establish_a_size_failure(self):
+        for inside, status in ((0, "no valid draws"), (6, "agrees")):
+            larger = {"status": status, "draws": inside, "outside_requires": 20,
+                      "unjudged_draws": 100, "requires_caps_size": True, "completeness": 1}
+            with self.subTest(status=status):
+                self.assertIsNone(spec_check.admission(checked(larger=larger)))
+                self.assertEqual(spec_check.admission(checked(larger=larger), require_larger=True),
+                                 "spec-larger-unmeasured")
+
+    def test_invalid_mutant_measurement_cannot_hide_a_measured_failure(self):
+        for near, cross in ((2, 0.1), (0.1, "unknown")):
+            with self.subTest(near=near, cross=cross):
+                larger = checked(completeness=near, cross_completeness=cross)
+                self.assertIs(spec_check.complete(larger), False)
+                self.assertIsNotNone(spec_check.admission(checked(larger=larger)))
+
+    @unittest.skipUnless(py_sandbox.available(), "the gate runs the oracle in the Python sandbox")
+    def test_a_larger_probe_error_preserves_the_ordinary_gate_result(self):
+        task = rl_reward.local_signals(1, ADD_ONE, ENTRY)["task"]
+        with patch.object(spec_check, "draw_beyond", side_effect=ValueError("no draw")):
+            verdict = spec_gate.judge(task, ENTRY, ENTRY["rec"]["code"])
+        self.assertTrue(verdict["passes"], verdict["why"])
+        self.assertEqual(verdict["larger"]["status"], "not measured (ValueError)")
+        self.assertIsNotNone(spec_check.admission(verdict["agreement"], require_larger=True))

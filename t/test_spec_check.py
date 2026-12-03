@@ -81,6 +81,7 @@ class SpecificationChecks(unittest.TestCase):
             self.assertEqual(saved["results"]["old/task"], prior["results"]["old/task"])
             self.assertEqual(saved["disagree"], prior["disagree"])
             self.assertEqual(saved["runs"][0]["tags"], [tag])
+            self.assertEqual(sum(saved["runs"][0]["counts"].values()), saved["checked"] - prior["checked"])
 
 
 if __name__ == "__main__":

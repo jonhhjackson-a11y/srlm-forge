@@ -47,6 +47,7 @@ class Reporting(unittest.TestCase):
                              "--prompts-per-step", str(len(rl_reward.ORDER)), "--group", "2"])
             stats = json.loads((root / "log.jsonl").read_text())
         passing = sum(row["reward"] >= rl_reward.TIERS["tests"] for row in results)
+        self.assertEqual(sum(stats["tiers"].values()), len(results))
         self.assertEqual(stats["tests_or_better"], passing)
         self.assertEqual(stats["proved"], 2)
 

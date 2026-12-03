@@ -69,7 +69,8 @@ def test_older_verdicts_are_given_the_measurement_and_nothing_else_in_them_chang
                 "set/wrong": {"status": "disagrees", "task_id": 271},
                 "other/table": {"status": "agrees", "task_id": 271}}
     out, counts = larger_inputs.add(verdicts, ["set"], "v5", jobs=1, root=tmp_path)
-    assert counts == {"agreeing verdicts": 4, "measured": 2, "do not stand on larger inputs": 1, "not measured": 0}
+    assert counts["measured"] + counts["not measured"] == counts["agreeing verdicts"]
+    assert counts == {"agreeing verdicts": 3, "measured": 2, "do not stand on larger inputs": 1, "not measured": 1}
     assert spec_check.larger_reason(out["set/table"]["larger"]) and spec_check.larger_reason(out["set/sum"]["larger"]) is None
     assert "larger" not in out["set/gone"] and "larger" not in out["set/wrong"] and "larger" not in out["other/table"]
     assert {k: v for k, v in out["set/table"].items() if k != "larger"} == verdicts["set/table"] and "larger" not in verdicts["set/table"]
@@ -86,3 +87,11 @@ def test_the_command_refuses_to_write_over_the_verdicts_it_reads(tmp_path):
         raise AssertionError("it wrote over its input")
     assert larger_inputs.main(["--verdicts", str(f), "--out", str(tmp_path / "w.json")]) == 0
     assert json.loads((tmp_path / "w.json").read_text())["larger_inputs"]["draws"] == spec_check.LARGER_DRAWS
+
+def test_saved_unmeasured_and_contradicted_larger_results_partition_the_report(tmp_path):
+    verdicts = {"arm/bounded": {"status": "agrees", "larger": {"status": "no valid draws", "draws": 0}},
+                "arm/wrong": {"status": "agrees", "larger": {"status": "disagrees"}},
+                "arm/partial": {"status": "agrees", "larger": {"status": "agrees", "draws": 1}}}
+    _, counts = larger_inputs.add(verdicts, ["arm"], "v5", jobs=1, root=tmp_path)
+    assert counts["measured"] + counts["not measured"] == counts["agreeing verdicts"]
+    assert (counts["measured"], counts["do not stand on larger inputs"], counts["not measured"]) == (1, 1, 2)

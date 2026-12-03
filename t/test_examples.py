@@ -259,3 +259,13 @@ def test_the_suggested_inputs_are_run_first_and_what_the_model_wrote_beside_them
 def test_with_no_draft_that_runs_the_person_is_told_to_give_examples():
     with pytest.raises(examples.Refused, match="wrote no Python draft that could be run"):
         examples.propose(model("nothing", "still nothing"), "Something.", n=2)
+
+@needs_sandbox
+def test_every_offered_draft_answer_can_be_read_back():
+    drafts = [{"fn": "f", "kinds": ["int"], "code": "def f(x): return " + output}
+              for output in ("True", "float('inf')")]
+    dialog = examples.Dialogue("f", examples.run(drafts, [(1,)]))
+    question = dialog.next()
+    assert question["choices"]
+    assert all(examples.read_value(choice)[0] for choice in question["choices"]), question
+    assert question["choices"] == ["True"]

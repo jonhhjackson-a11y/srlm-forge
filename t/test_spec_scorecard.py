@@ -65,6 +65,7 @@ class PostCompleteness(unittest.TestCase):
             ({"status": "no reference"}, "return zero"),
             ({}, None),
         ])
+        self.assertEqual(q["post_completeness_n"] + q["post_completeness_unknown"], q["answers"])
         self.assertEqual(q["post_completeness"], 0.25)
         self.assertEqual(q["post_completeness_n"], 4)
         self.assertEqual(q["post_completeness_unknown"], 1)
