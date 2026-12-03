@@ -382,15 +382,17 @@ def _not_compared(task: dict, entry: dict) -> str | None:
     for ty, i in sides:
         cells = [pt["expected"] if i is None else pt["args"][i] for pt in entry["points"]]
         if any(typed_values.is_typed(k) for k, _v in cells):
-            why = to_python.uncarried(ty, [v for _k, v in cells], dts, result=i is None)
+            try:
+                why = to_python.uncarried(ty, [v for _k, v in cells], dts, result=i is None)
+            except RecursionError:
+                why = "the Python boundary recurses too deeply"
             if why:
                 return f"{se._type_words(ty)}: {why}"
     return None
 
 
 def _compared(task: dict, code: str, fn: str, tests: list[str], entry: dict) -> dict:
-    """to_python.check's comparison of the program with the person's function, or, where it cannot carry a type,
-    no comparison and the reason (`abstained`): never a difference claimed that was not seen."""
+    """Compare the recorded calls with the person's function and name any type the boundary cannot carry."""
     cannot = _not_compared(task, entry)
     if cannot:
         return {"agrees": False, "abstained": True,

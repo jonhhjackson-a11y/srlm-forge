@@ -12,6 +12,10 @@ import interp
 import typed_values
 
 
+class Unrecordable(ValueError):
+    """A probe needs a value the archive cannot preserve."""
+
+
 def _integer_literal(node):
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node.value
@@ -297,15 +301,16 @@ def additions(task, src, fn, names, existing, tried_integers, n, make_probe):
                     skipped[env] += 1
                     continue
                 try:
-                    probe = make_probe(env, maximum, remaining)
-                    key, row, assertion, shown, args = probe
+                    key, row, size, args = make_probe(env, maximum, remaining)
                     if key in seen:
                         report["already drawn"] += 1
                         continue
-                    remaining -= len(assertion)
+                    remaining -= size
                     seen.add(key)
-                    extra.append((row, assertion, shown))
+                    extra.append(row)
                     tried_integers.update(_input_integers(args))
+                except Unrecordable:
+                    raise
                 except Exception as why:
                     skipped[str(why) or type(why).__name__] += 1
             exhausted |= report["attempted"] >= interp.MAX_POINTS
@@ -314,12 +319,16 @@ def additions(task, src, fn, names, existing, tried_integers, n, make_probe):
         tally = Counter(outcomes.values())
         report["probed literals"] = tally.pop(None, 0)
         if exhausted and tally.get("not in drawn domain"):
-            tally["draw budget"] = tally.pop("not in drawn domain")
+            tally["draw budget"] += tally.pop("not in drawn domain")
         report.update(added=len(extra))
         if oversized_boundaries:
             report["skipped boundaries"] = {"integer digit limit": len(oversized_boundaries)}
         report["skipped inputs"], report["skipped literals"] = dict(skipped), dict(tally)
         return extra, report
+    except Unrecordable as why:
+        report["unrecordable"] = str(why)
+        report["skipped literals"] = {"unrecordable input": report["mined literals"]}
+        return [], report
     except Exception as why:
         report.update(attempted=0, added=0)
         report["mining error"] = type(why).__name__

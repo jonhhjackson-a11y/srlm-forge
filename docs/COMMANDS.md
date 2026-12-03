@@ -132,10 +132,17 @@ check. The report counts distinct mined integers, probed integers and skipped
 integers by reason, including the draw budget. If mining fails, it gives the
 reason and runs the ordinary comparison. A verify certificate saves the ordered
 inputs and answers as typed JSON. Set elements and map entries can appear in
-any order when counting distinct supplemental inputs. The archive keeps the
-order used in the assertion. On replay each explicit Python example keeps its
-own result type, and the `t` program must pass the corresponding `t` test.
-For a generated input, replay checks the recorded result and any array writes.
+any order when counting distinct supplemental inputs. Two different `t`
+constructors can require separate comparisons at the same Python argument.
+The archive keeps the order used in the assertion. On replay each explicit
+Python example keeps its own result type, and the `t` program must pass the
+corresponding `t` test.
+Each probe also saves its original `t` arguments, including constructor names
+and exact fractions. Replay runs the interpreter on those arguments. For a
+generated call it applies the same conversion to Python as the live comparison
+and checks the result and any array writes. When the archive cannot represent a
+value, verification declines that candidate and names the reason. An archive
+that lacks the original `t` arguments cannot reproduce that comparison.
 Python strings that contain surrogates can be stored as lists of code points.
 If the Python gives a different answer on a later run, replay fails and names
 the input. Older verify certificates without

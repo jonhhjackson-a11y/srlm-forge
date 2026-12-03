@@ -1397,11 +1397,12 @@ def result_value(task, value, *, runtime=False):
     return read(value, task["returns"][0]["type"], typed_values.datatypes_of(task))
 
 
-def evaluate_point(task: dict, point: dict) -> dict:
-    """Compare one assertion and retain interpreter values for callers that inspect the result."""
-    env, refusal = bind_point(task, point)
-    if refusal is not None:
-        return refusal
+def evaluate_point(task: dict, point: dict, *, env=None) -> dict:
+    """Check an example at its bound t input, reading the source arguments when no binding is supplied."""
+    if env is None:
+        env, refusal = bind_point(task, point)
+        if refusal is not None:
+            return refusal
     ret = task["returns"][0]["name"]
     funs = interp.funs_of(task, task["body"])
     st = interp.St()

@@ -1,5 +1,6 @@
 """Record and replay the Python calls made beside a t program."""
 import ast
+from fractions import Fraction
 import json
 import math
 import subprocess
@@ -15,7 +16,14 @@ import typed_values
 
 
 def pack(value):
-    """JSON preserves small scalars and lists. Tags preserve every other Python literal type."""
+    """Preserve each interpreter and Python value, including the types of nested fields."""
+    try:
+        return _pack(value)
+    except RecursionError as error:
+        raise python_seeds.Unrecordable("the probe archive cannot represent this recursive value") from error
+
+
+def _pack(value):
     if value is typed_values.NO_VALUE:
         return {"no value": True}
     if type(value) is int and value.bit_length() > 2000:
@@ -29,15 +37,25 @@ def pack(value):
         return value
     if value is None or type(value) in (bool, int):
         return value
-    if isinstance(value, float) and math.isfinite(value):
+    if type(value) is float and math.isfinite(value):
         return {"float": value.hex()}
-    if isinstance(value, dict):
-        return {"dict": [[pack(k), pack(v)] for k, v in value.items()]}
-    if isinstance(value, list):
-        return [pack(v) for v in value]
-    if isinstance(value, (tuple, set, frozenset)):
-        return {type(value).__name__: [pack(v) for v in value]}
-    raise ValueError("value has no Python literal")
+    if type(value) is dict:
+        return {"dict": [[_pack(k), _pack(v)] for k, v in value.items()]}
+    if type(value) is list:
+        return [_pack(v) for v in value]
+    if type(value) in (tuple, set, frozenset):
+        return {type(value).__name__: [_pack(v) for v in value]}
+    if type(value) is Fraction:
+        return {"real": [_pack(value.numerator), _pack(value.denominator)]}
+    if type(value) is interp.Pair:
+        return {"pair": [_pack(value.a), _pack(value.b)]}
+    if type(value) is interp.Tup:
+        return {"product": [_pack(v) for v in value.items]}
+    if type(value) is interp.MapV:
+        return {"t-map": [[_pack(k), _pack(v)] for k, v in value.items]}
+    if type(value) is interp.Ctor:
+        return {"constructor": [value.dtype, value.ctor, [_pack(v) for v in value.args]]}
+    raise python_seeds.Unrecordable(f"the probe archive cannot represent {type(value).__name__}")
 
 
 def unpack(value):
@@ -56,6 +74,17 @@ def unpack(value):
         return int(items, 16)
     if tag == "float" and isinstance(items, str):
         return float.fromhex(items)
+    if tag == "real":
+        return Fraction(*map(unpack, items))
+    if tag == "pair":
+        return interp.Pair(*map(unpack, items))
+    if tag == "product":
+        return interp.Tup(tuple(map(unpack, items)))
+    if tag == "t-map":
+        return interp.MapV(tuple((unpack(k), unpack(v)) for k, v in items))
+    if tag == "constructor":
+        dtype, ctor, args = items
+        return interp.Ctor(dtype, ctor, tuple(map(unpack, args)))
     if tag == "dict" and isinstance(items, list):
         return {unpack(k): unpack(v) for k, v in items}
     if tag in ("tuple", "set", "frozenset") and isinstance(items, list):
@@ -64,17 +93,40 @@ def unpack(value):
 
 
 def value_key(value):
-    """A hashable Python value that ignores set and map order and keeps types at every depth."""
+    """Keep the type at every depth and ignore the order of sets and maps."""
     kind = type(value)
     if kind is float:
         return kind, value.hex()
-    if isinstance(value, dict):
-        return kind, frozenset((value_key(k), value_key(v)) for k, v in value.items())
+    if kind is interp.Pair:
+        return kind, value_key(value.a), value_key(value.b)
+    if kind is interp.Tup:
+        return kind, value_key(value.items)
+    if kind is interp.Ctor:
+        return kind, value.dtype, value.ctor, value_key(value.args)
+    if isinstance(value, (dict, interp.MapV)):
+        items = value.items if kind is interp.MapV else value.items()
+        return kind, frozenset((value_key(k), value_key(v)) for k, v in items)
     if isinstance(value, (set, frozenset)):
         return kind, frozenset(map(value_key, value))
     if isinstance(value, (tuple, list)):
         return kind, tuple(map(value_key, value))
     return kind, value
+
+
+def _in_recorded_order(packed, written):
+    """Order the projected arguments as the sandbox received them, including nested sets and dicts."""
+    if packed == written:
+        return packed
+    if isinstance(packed, list):
+        return [_in_recorded_order(v, w) for v, w in zip(packed, written)]
+    (tag, items), = packed.items()
+    order = written[tag]
+    if tag in ("dict", "set", "frozenset"):
+        def key(item):
+            return value_key(unpack(item[0] if tag == "dict" else item))
+        by_key = {key(item): item for item in items}
+        items = [by_key[key(item)] for item in order]
+    return {tag: _in_recorded_order(items, order)}
 
 
 def literal(packed):
@@ -93,7 +145,11 @@ def literal(packed):
         if tag == "frozenset":
             return "frozenset([" + parts + "])"
         return "{" + parts + "}" if items else "set()"
+    if tag == "real":
+        return f"__import__('fractions').Fraction({literal(items[0])}, {literal(items[1])})"
     value = unpack(packed)
+    if tag not in ("float", "int", "str"):
+        raise python_seeds.Unrecordable(f"the Python call cannot represent {type(value).__name__}")
     return hex(value) if tag == "int" else repr(value)
 
 
@@ -124,15 +180,18 @@ class Comparison:
             raise ValueError("invalid example for " + fn)
         self.examples = [_example(line, p["raw"]) for line, p in zip(tests, self.points)]
 
-    def check_examples(self):
-        for point, (_, line) in zip(self.points, self.examples):
-            verdict = spec_experiment.run_point(self.task, point)["verdict"]
-            if verdict != "pass":
-                raise ValueError(f"the t test {line} reports {verdict}")
+    def check_example(self, index, env):
+        verdict = spec_experiment.evaluate_point(self.task, self.points[index], env=env)["verdict"]
+        if verdict != "pass":
+            raise ValueError(f"the t test {self.examples[index][1]} reports {verdict}")
+
+    def example_input(self, index):
+        env, refusal = spec_experiment.bind_point(self.task, self.points[index])
+        if refusal:
+            raise ValueError(f"the t test {self.examples[index][1]} reports {refusal['verdict']}")
+        return self.input(env)
 
     def result(self, env, maximum=None, remaining=None):
-        if remaining is not None:
-            remaining = python_seeds._seed_value_budget(env.values(), maximum, remaining)
         heap = {}
         got, refusal = to_python._interp_result(self.task, env, heap)
         args = [to_python._t_value_to_py(env[name], kind) for (name, _), kind in zip(self.names, self.ins)]
@@ -148,36 +207,55 @@ class Comparison:
             outcome["heap"] = pack([to_python._t_value_to_py(heap[self.names[i][0]], "array") for i in self.mods])
         return args, outcome
 
-    def assertion(self, args, outcome):
-        call = f"{self.fn}(*{literal(args)})"
-        if outcome.get("refuses"):
-            line = f"assert _t_refuses({self.fn}, *{literal(args)})"
+    def assertion(self, row):
+        if "example" in row:
+            line = self.examples[row["example"]][1]
+            return to_python._strict_example(line), line
+        args = literal(row["args"])
+        if row.get("refuses"):
+            line = f"assert _t_refuses({self.fn}, *{args})"
             return line, line
-        expected = outcome["answer"]
-        if "heap" in outcome:
-            call = f"_t_call_heap({self.fn}, {literal(args)}, {self.mods})"
-            expected = {"tuple": [expected, outcome["heap"]]}
-        return f"assert _t_same({call}, {literal(expected)})", f"assert {call} == {literal(expected)}"
+        call = f"{self.fn}(*{args})"
+        expected = row["answer"]
+        if "heap" in row:
+            call = f"_t_call_heap({self.fn}, {args}, {self.mods})"
+            expected = {"tuple": [expected, row["heap"]]}
+        want = literal(expected)
+        return f"assert _t_same({call}, {want})", f"assert {call} == {want}"
 
-    def bind(self, args):
-        if not isinstance(args, list) or len(args) != len(self.names):
-            raise ValueError("wrong probe arity")
-        return {name: typed_values.read_at(v, "seq" if ty == "array" else ty, self.dts)
-                for (name, ty), v in zip(self.names, args)}
+    def input(self, env):
+        return pack([env[name] for name, _ in self.names])
+
+    def environment(self, row):
+        if "t args" not in row:
+            raise ValueError("the original t input was not recorded")
+        original = unpack(row["t args"])
+        if not isinstance(original, list) or len(original) != len(self.names):
+            raise ValueError("wrong t probe arity")
+        return {name: value for (name, _), value in zip(self.names, original)}
+
+    def probe(self, env, maximum=None, remaining=None):
+        if remaining is not None:
+            remaining = python_seeds._seed_value_budget(env.values(), maximum, remaining)
+        original = self.input(env)
+        args, outcome = self.result(env, maximum, remaining)
+        return {"t args": original, "args": pack(args), **outcome}
 
     def ordinary(self, tests, n, outside):
         """Use the engine's domain, conversion and typed example variants in their comparison order."""
         rows, refusals = [], []
         def add(env):
             try:
-                args, outcome = self.result(env)
+                row = self.probe(env)
+            except python_seeds.Unrecordable:
+                raise
             except (interp.Budget, interp.Undef, RecursionError, ZeroDivisionError, OverflowError, TypeError, ValueError, typed_values.Unreadable):
                 return
-            if "refuses" in outcome:
+            if "refuses" in row:
                 if len(refusals) < outside:
-                    refusals.append({"args": pack(args), **outcome})
+                    refusals.append(row)
             else:
-                rows.append({"args": pack(args), **outcome})
+                rows.append(row)
         for env in interp.domain(self.task, self.names, interp.MAX_POINTS):
             if len(rows) >= n:
                 break
@@ -185,7 +263,6 @@ class Comparison:
         if any(k.startswith("form:") for k in self.ins):
             for env in to_python._example_inputs(self.task, tests, self.ins):
                 add(env)
-        rows.extend({**row, "example": i} for i, (row, _) in enumerate(self.examples))
         return rows, refusals
 
 
@@ -193,51 +270,78 @@ def check(task, src, fn, tests=None, n=200, per_test=3, outside=0, *, seed=True)
     tests = [t.strip() for t in tests or [] if t.strip()]
     try:
         comp = Comparison(task, fn, tests)
-    except to_python.Uncarried:
-        return to_python.check(task, src, fn, tests, n, per_test, outside)
-    except ValueError as why:
+        return _compare(comp, src, tests, n, per_test, outside, seed)
+    except to_python.Uncarried as why:
+        return {"agrees": False, "abstained": True, "inputs": 0, "why": f"the comparison with your function cannot carry {why}"}
+    except (ValueError, RecursionError) as why:
         return {"agrees": False, "abstained": True, "inputs": 0, "why": str(why)}
-    rows, refusals = comp.ordinary(tests, n, outside)
-    existing = {value_key(unpack(r["args"])) for r in rows + refusals}
-    tried_integers = {v for r in rows + refusals for v in python_seeds._input_integers(unpack(r["args"]))}
+
+
+def _compare(comp, src, tests, n, per_test, outside, seed):
+    ordinary, refusals = comp.ordinary(tests, n, outside)
+    examples = [{**row, "example": i, "t args": comp.example_input(i)} for i, (row, _) in enumerate(comp.examples)]
+
+    def key(row, args):
+        # Two constructors can have different t answers at the same Python argument.
+        return value_key(unpack(row["t args"])), value_key(args)
+
+    existing, tried_integers = set(), set()
+    for row in ordinary + examples + refusals:
+        args = unpack(row["args"])
+        existing.add(key(row, args))
+        tried_integers.update(python_seeds._input_integers(args))
 
     def make_probe(env, maximum, remaining):
-        args, outcome = comp.result(env, maximum, remaining)
-        if "refuses" in outcome:
+        row = comp.probe(env, maximum, remaining)
+        if "refuses" in row:
             raise ValueError("outside requires")
-        row = {"args": pack(args), **outcome}
-        assertion, shown = comp.assertion(row["args"], outcome)
+        assertion, _ = comp.assertion(row)
         if len(assertion) > remaining:
             raise ValueError("seed assertion size")
-        return value_key(args), row, assertion, shown, args
+        args = unpack(row["args"])
+        return key(row, args), row, len(assertion), args
 
-    extra, seeding = python_seeds.additions(task, src, fn, comp.names, existing, tried_integers, n, make_probe) if seed else ([], {})
-    appended = [assertion for _, assertion, _ in extra]
-    report = to_python.check(task, src, fn, [line for _, line in comp.examples] + appended, n, per_test, outside)
-    probes = rows + [row for row, _, _ in extra] + refusals
+    extra, seeding = (python_seeds.additions(comp.task, src, comp.fn, comp.names, existing, tried_integers, n, make_probe)
+                      if seed else ([], {}))
+    report = {"agrees": False, "inputs": 0, "refused": 0}
     if seed:
         report["seeding"] = seeding
-    if report.get("agrees"):
-        if report["inputs"] + report["refused"] != len(probes):
-            raise ValueError("engine comparison count differs from the recorded inputs")
-        try:
-            comp.check_examples()
-        except ValueError as why:
-            report.update(agrees=False, why=str(why))
-        else:
-            report["probes"] = probes
-    elif "first" in report:
-        report["first"] = dict(zip(appended, (shown for _, _, shown in extra))).get(report["first"], report["first"])
-    else:
-        report.update(inputs=0, refused=0)
-        if seeding.get("probed literals"):
+    if seeding.get("unrecordable"):
+        return {**report, "abstained": True, "why": seeding["unrecordable"]}
+    if not ordinary and not extra and any(k.startswith("form:") for k in [*comp.ins, comp.out]):
+        _unrun(seeding, "no generated input")
+        return {**report, "abstained": True,
+                "why": "no input of the program's domain could be written as the values your function takes"}
+    if not (ordinary or examples or extra):
+        _unrun(seeding, "no input")
+        return {**report, "why": "no input to check on"}
+
+    rows = ordinary + examples + extra + refusals
+    # The sandbox and the certificate consume the same ordered comparisons.
+    lines = [comp.assertion(row) for row in rows]
+    result = py_sandbox.run_tests(src + to_python._REFUSES, [strict for strict, _ in lines], per_test=per_test)
+    if result.get("status") == "ran":
+        report.update(inputs=len(rows) - len(refusals), refused=len(refusals))
+        if result.get("all_pass"):
             try:
-                status = json.loads(report.get("why", ""))["status"]
-            except (ValueError, KeyError, TypeError):
-                status = "unavailable"
-            seeding["skipped literals"]["sandbox " + status] = seeding["probed literals"]
-            seeding["probed literals"] = 0
-    return report
+                for i, row in enumerate(examples):
+                    comp.check_example(i, comp.environment(row))
+            except ValueError as why:
+                return {**report, "abstained": isinstance(why, python_seeds.Unrecordable), "why": str(why)}
+            return {**report, "agrees": True, "probes": rows}
+        for (_, shown), verdict in zip(lines, result.get("verdicts") or []):
+            if verdict != "pass":
+                report["first"] = shown
+                break
+    else:
+        _unrun(seeding, "sandbox " + result.get("status", "unavailable"))
+    return {**report, "why": json.dumps(result)[:300]}
+
+
+def _unrun(seeding, reason):
+    if seeding.get("probed literals"):
+        seeding["skipped literals"][reason] = seeding["probed literals"]
+        seeding["probed literals"] = 0
 
 
 def ordinary(task, src, fn, tests):
@@ -249,31 +353,35 @@ def _replay_checks(task, fn, tests, probes):
     if not isinstance(probes, list) or not probes:
         raise ValueError("the certificate has no recorded probes")
     comp = Comparison(task, fn, tests)
-    comp.check_examples()
+    if [r["example"] for r in probes if "example" in r] != list(range(len(comp.examples))):
+        raise ValueError("the recorded examples differ from the supplied assertions")
     checks, shown = [], []
     inputs = 0
     for row in probes:
         args = row["args"]
-        archived = {k: unpack(v) for k, v in row.items() if k != "example"}
+        env = comp.environment(row)
+        archived = {k: unpack(v) for k, v in row.items() if k not in ("example", "t args")}
         if "example" in row:
             index = row["example"]
             if type(index) is not int or not 0 <= index < len(tests):
                 raise ValueError("invalid example index")
             # The t test reads values at their declared types. The Python assertion keeps its own literal shapes.
-            point, line = comp.examples[index]
-            if not to_python._t_same(archived, {k: unpack(v) for k, v in point.items()}):
+            point, _ = comp.examples[index]
+            comp.check_example(index, env)
+            if value_key(archived) != value_key({k: unpack(v) for k, v in point.items()}):
                 raise ValueError(f"recorded example differs at {fn}(*{literal(args)})")
-            checks.append(to_python._strict_example(line))
-            shown.append(line)
             inputs += 1
         else:
-            _, outcome = comp.result(comp.bind(archived.pop("args")))
-            if not to_python._t_same(archived, {k: unpack(v) for k, v in outcome.items()}):
+            rebuilt, outcome = comp.result(env)
+            if value_key(rebuilt) != value_key(archived.pop("args")):
+                raise ValueError(f"{fn}(*{literal(args)}) differs from the recorded Python arguments")
+            if value_key(archived) != value_key({k: unpack(v) for k, v in outcome.items()}):
                 raise ValueError(f"{fn}(*{literal(args)}) differs from the recorded t result")
-            strict, witness = comp.assertion(args, row)
-            checks.append(strict)
-            shown.append(witness)
+            row = {**row, "args": _in_recorded_order(pack(rebuilt), args)}
             inputs += "refuses" not in outcome
+        strict, witness = comp.assertion(row)
+        checks.append(strict)
+        shown.append(witness)
     return checks, shown, inputs
 
 
@@ -309,6 +417,15 @@ class SpecificationCalls:
         self.calls = []
         self.pending = []
         self.difference = None
+        self.unrecordable = None
+
+    def encode(self, value):
+        try:
+            return pack(value)
+        except python_seeds.Unrecordable as why:
+            # The specification check can recover from a failed draw, but its archive still needs that value.
+            self.unrecordable = str(why)
+            raise
 
     def drawer(self, draw):
         def one(*args, **kw):
@@ -316,7 +433,7 @@ class SpecificationCalls:
                 value = draw(*args, **kw)
             else:
                 value = unpack(self.recorded[len(self.calls)]["draw"][len(self.pending)])
-            self.pending.append(pack(value))
+            self.pending.append(self.encode(value))
             return value
         return one
 
@@ -333,7 +450,7 @@ class SpecificationCalls:
                 if reply is typed_values.NO_VALUE:
                     row["unrepresentable"] = True
                 else:
-                    row["answer"] = pack(reply)
+                    row["answer"] = self.encode(reply)
                 return reply
             finally:
                 self._record(row, args)
@@ -359,6 +476,8 @@ def measure(task, entry, code, recorded=None):
     evidence = SpecificationCalls(recorded)
     result = spec_gate.judge(task, entry, code, evidence=evidence)
     evidence.finish()
+    if evidence.unrecordable:
+        return {**result, "passes": False, "why": evidence.unrecordable}
     if recorded is None:
         result["specification calls"] = evidence.calls
     elif evidence.difference or len(evidence.calls) != len(recorded):
