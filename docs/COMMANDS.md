@@ -122,8 +122,18 @@ parameters (`int`, `bool`, `str`, and lists and tuples of them such as
 proved `t` program and reports how many compared inputs your Python matched,
 including your examples. The comparison keeps the ordinary draws and tries
 integers from the Python source and their neighbours with a separate draw budget.
-It reports how many literals or extra inputs it skipped and why. The two functions can differ on other inputs. On a desktop
-CPU a ten-line function took one and a half to four and a half minutes. It is
+It tries the selected function's boundaries first when it can identify a plain
+definition. A literal counts as probed when its exact integer occurs in a
+generated argument that ran, including inside a collection or in a refusal
+check. The report counts distinct mined integers, probed integers and skipped
+integers by reason, including the draw budget. If mining fails, it gives the
+reason and runs the ordinary comparison.
+
+Seeding is a best effort to catch honest boundary mistakes. A trigger computed
+at run time or decoy literals inside the function can hide a wrong answer.
+Only the `t` program has a proof. The Python verdict says how many inputs were
+compared. On a desktop CPU a ten-line function took one and a half to four
+and a half minutes. It is
 not an easier way in than a question: on 111 held-out functions in one run it
 found a proved twin for 9, where `dawnr ask` showed an answer for 7 of the same
 questions ([the record](../t/PREDICT-2026-10-05-verify-python.md)). What it adds
