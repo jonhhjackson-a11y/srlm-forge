@@ -4594,7 +4594,9 @@ class Lower:
             if v not in sub:
                 raise ValueError(f"unbound variable {v!r}")
             if sub[v] is None:
-                raise ValueError(f"read of unassigned {v!r}")
+                raise NotImplementedError(
+                    f"spark: no assigned value for read of {v!r} on this path "
+                    "(SPEC.md 'The twins', WRONG-VAR)")
             return sub[v]
         if "comp" in e:
             return self._comp_call(e, sub, types)
@@ -6686,13 +6688,13 @@ def _lower_method(task: dict, m: dict, L: "Lower") -> list[str]:
         env, esc, val = mL.compile_r(
             m["body"], {ret["name"]: None}, base_types, psub, ret["name"])
         if env[ret["name"]] is None:
-            raise ValueError(f"method body never assigns {ret['name']!r}")
+            raise NotImplementedError(f"spark: method body never assigns {ret['name']!r} (SPEC.md 'Early exit (v1)')")
         final = env[ret["name"]] if esc is None \
             else f"(if {esc} then {val} else {env[ret['name']]})"
     else:
         env = mL.compile(m["body"], {ret["name"]: None}, base_types, psub)
         if env[ret["name"]] is None:
-            raise ValueError(f"method body never assigns {ret['name']!r}")
+            raise NotImplementedError(f"spark: method body never assigns {ret['name']!r} (SPEC.md 'Early exit (v1)')")
         final = env[ret["name"]]
     final = _with_obls(mL.obls, final)
     aspects = []
@@ -7170,13 +7172,13 @@ def _lower(task: dict, body: list, witness: dict | None = None) -> str:
         env, esc, val = L.compile_r(
             body, {ret["name"]: None}, base_types, psub, ret["name"])
         if env[ret["name"]] is None:
-            raise ValueError(f"body never assigns {ret['name']!r}")
+            raise NotImplementedError(f"spark: body never assigns {ret['name']!r} (SPEC.md 'Early exit (v1)')")
         final = env[ret["name"]] if esc is None \
             else f"(if {esc} then {val} else {env[ret['name']]})"
     else:
         env = L.compile(body, {ret["name"]: None}, base_types, psub)
         if env[ret["name"]] is None:
-            raise ValueError(f"body never assigns {ret['name']!r}")
+            raise NotImplementedError(f"spark: body never assigns {ret['name']!r} (SPEC.md 'Early exit (v1)')")
         final = env[ret["name"]]
     # SPEC.md "Methods (v1)": the task body's method-call Pre obligations
     # (Lower.obls); none, and `final` unchanged, for a task without methods.

@@ -90,3 +90,5 @@ wf-task-decreases-int.t	1	1	task-decreases-int
 wf-field-type-clash.t	4	9	field-type-clash
 wf-field-type-clash-decl.t	1	1	field-type-clash
 wf-spec-fun-decreases-selfcall.t	2	1	spec-fun-decreases-selfcall
+../lowering_refusals/missing_return.t	1	1	return-unassigned
+../lowering_refusals/read_return.t	7	12	read-unassigned

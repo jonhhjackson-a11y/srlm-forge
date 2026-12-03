@@ -3059,7 +3059,10 @@ class Ctx:
         if op in ARITH:
             a, b = (self.zx(x, env, local) for x in e["args"])
             return f"({a} {ARITH[op]} {b})"
-        raise ValueError(f"t -> fstar: not an int expression: {op!r}")
+        construct = "rational literal" if "rat" in e else op or next(iter(e), "empty expression")
+        section = "Exact rationals (v1)" if "rat" in e or op == "toreal" else "Compositional types (v1)"
+        raise NotImplementedError(
+            f"fstar: cannot render {construct!r} as an integer expression (SPEC.md '{section}')")
 
     def bx(self, e: dict, env: dict, local: dict) -> str:
         """Computational bool. && and || short-circuit in F* exactly as t's

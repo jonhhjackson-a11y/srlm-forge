@@ -27,10 +27,10 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def structural_errors(task):
-    errors = fuzz_lower.check_wf(task)
+def structural_errors(task, *, task_body_pending=False):
+    errors = fuzz_lower.check_wf(task, task_body_pending=task_body_pending)
     promoted = False
-    if errors and task.get('t') == 0 and not fuzz_lower.check_wf(dict(task, t=1)):
+    if errors and task.get('t') == 0 and not fuzz_lower.check_wf(dict(task, t=1), task_body_pending=task_body_pending):
         errors, promoted = [], True
     return errors, promoted
 
@@ -50,7 +50,7 @@ def training(path):
             continue
         key = hashlib.sha256(student_rows._normalised(task, body=True).encode()).hexdigest()
         if key not in programs:
-            errors, promoted = structural_errors(task)
+            errors, promoted = structural_errors(task, task_body_pending=task.get('body') == [])
             programs[key] = {'program_sha256': key, 'has_body': bool(task.get('body')),
                 'errors': errors, 'header_promotion': promoted, 'source_rows': []}
         programs[key]['source_rows'].append(index)
@@ -115,8 +115,7 @@ def development(root, arm):
                     errors, _ = structural_errors(task)
                     item.update(category='not well formed' if errors else 'passes structural gates', errors=errors)
         if item['category'] == 'not well formed':
-            errors, _ = structural_errors(spec)
-            item['given_spec_errors'] = [e for e in errors if not e.startswith('task decreases without a self-call')]
+            item['given_spec_errors'], _ = structural_errors(spec, task_body_pending=True)
             item['forward_helper_calls'] = forward_helper_calls(spec)
         findings.append(item)
     assert findings, 'missing preserved development requests'

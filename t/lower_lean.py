@@ -3316,7 +3316,9 @@ class Lower:
         for d in self.task.get("datatypes", []):
             if d["name"] == dname:
                 return d["ctors"]
-        raise KeyError(dname)
+        raise NotImplementedError(
+            f"lean: datatype {dname!r} has no constructor declarations in the lowering "
+            f"of {self.task['name']!r} (SPEC.md 'Datatypes (v2): fields')")
 
     def _arm_fresh(self, arm: dict, env: dict) -> dict:
         """The arm with any binder that occurs in an outer substitution's rendered value renamed fresh (and

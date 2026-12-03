@@ -58,6 +58,8 @@ from __future__ import annotations
 
 import re
 
+from interp import assigned
+
 # ===========================================================================
 # 0. The SPEC.md rule catalogue.
 #
@@ -170,6 +172,8 @@ RULES: dict[str, str] = {
                     "in scope (Gate 1 scope rule)",
     "requires-bool": "each requires clause must be bool",
     "return-name": "return must name the task's return variable (Early exit)",
+    "return-unassigned": "every path must assign the return or end in return (v0; Early exit)",
+    "read-unassigned": "reading the return before its first assignment is ill-formed (The twins, WRONG-VAR)",
     "return-unreachable": "no statement follows a return in its block (Early exit)",
     "exit-outside-loop": "break and continue belong to a loop body (Early exits)",
     "exit-unreachable": "no statement follows a break or continue in its block (Early exits)",
@@ -1146,7 +1150,8 @@ def expression_type(expr: dict, variables: dict, functions: dict | None = None,
 
 
 def check_wf(task: dict, positions: dict | None = None,
-            file: str = "<string>", *, expression_funs: dict | None = None) -> list:
+            file: str = "<string>", *, expression_funs: dict | None = None,
+            task_body_pending: bool = False) -> list:
     """Well-formedness errors in `task` (SYNTAX.md's grammar plus SPEC.md's
     scope, typing and gate rules). With no `positions` argument (the default)
     the return is a list[str], each `"message [SPEC: rule]"`, byte-identical
@@ -1162,7 +1167,9 @@ def check_wf(task: dict, positions: dict | None = None,
     means `task` is well-formed, in either form. `expression_funs` is the
     surface elaborator's temporary signature environment for inline calls;
     it does not add definitions to the task or authorize new backend nodes.
-    The elaborator checks again without it after expansion."""
+    The elaborator checks again without it after expansion. A contract with
+    an empty task body can defer that body's assignment and recursion checks
+    until implementation. Method and spec-function bodies are checked in full."""
     errs = _Errs(positions, file)
     ver = task["t"]
     if not NAME_RE.match(task["name"]):
@@ -1304,10 +1311,11 @@ def check_wf(task: dict, positions: dict | None = None,
             _e(errs, task, "task decreases is not int or a datatype value", "task-decreases-int")
     if _self_calls(task["ensures"], task["name"]):
         _e(errs, task, "ensures references the task name (SPEC.md gate 3)", "no-self-in-ensures")
+    pending = task_body_pending and task["body"] == []
     selfrec = _self_calls(task["body"], task["name"])
     if selfrec and "decreases" not in task:
         _e(errs, task, "self-recursive body without a task decreases", "decreases-selfcall")
-    if not selfrec and "decreases" in task:
+    if not pending and not selfrec and "decreases" in task:
         _e(errs, task, "task decreases without a self-call", "decreases-selfcall")
     methods = task.get("methods", [])       # a v0 task with methods: v0-frozen above
     mnames = [m.get("name") for m in methods]
@@ -1354,6 +1362,12 @@ def check_wf(task: dict, positions: dict | None = None,
     _check_stmts(task["body"], benv, bfuns, dtypes, ver, errs, {ret["name"]},
                  lemmas=lsigs)
     _check_returns(task["body"], ret["name"], errs)
+    # An inline call may discard an argument. Check which variables it reads after substitution.
+    if not errs and expression_funs is None:
+        for method in methods:
+            _check_result_assignment(method, all_methods, errs)
+        if not pending:
+            _check_result_assignment(task, all_methods | {task["name"]}, errs)
     return errs
 
 
@@ -1578,6 +1592,53 @@ def _check_call_positions(body, names, errs) -> None:
             _no_method_calls(w.get("invariants", []), names, errs)
             _no_method_calls(w.get("decreases"), names, errs)
             _check_call_positions(w.get("body", []), names, errs)
+
+
+def _check_result_assignment(unit, method_names, errs):
+    """Check the existence of a write and reads before control flow needs a proof."""
+    name = unit["returns"][0]["name"]
+    body = unit["body"]
+    if name not in assigned(body):
+        _e(errs, unit, f"body never assigns return {name!r} or exits with return", "return-unassigned")
+
+    def check_reads(node):
+        if isinstance(node, list):
+            for item in node:
+                check_reads(item)
+        elif isinstance(node, dict):
+            if node == {"var": name}:
+                _e(errs, node, f"read of {name!r} before its first assignment", "read-unassigned")
+            elif "ite" in node:
+                check_reads(node["ite"]["cond"])
+            elif "match" in node:
+                check_reads(node["match"]["scrutinee"])
+            elif node.get("op") in ("and", "or", "implies"):
+                check_reads(node["args"][:1])
+            elif "lam" in node:
+                return
+            elif domain := node.get("forall") or node.get("exists") or node.get("comp"):
+                # An empty range or collection evaluates its bounds or source only.
+                for key in ("lo", "hi", "in", "seq"):
+                    if key in domain:
+                        check_reads(domain[key])
+            else:
+                for child in node.values():
+                    check_reads(child)
+
+    for stmt in body:
+        if "if" in stmt or "while" in stmt or "par" in stmt:
+            break
+        if "assign" in stmt or "return" in stmt:
+            target, value = stmt["assign"] if "assign" in stmt else stmt["return"]
+            check_reads(value)
+            if target == name:
+                break
+        elif "var" in stmt:
+            check_reads(stmt["var"]["init"])
+        elif "aset" in stmt:
+            check_reads(stmt["aset"][1:])
+        if _calls_any(stmt, method_names):
+            break
 
 
 def _check_returns(body, rname, errs):

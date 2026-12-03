@@ -46,9 +46,12 @@ class ScorerTests(unittest.TestCase):
         for text in ("  r := ;\n}\n", "not t at all\n", "", "  r := x;\n"):
             self.assertEqual(self.score(entry, text)["verdict"], "malformed", text)
 
-    def test_a_body_that_never_assigns_the_return_is_undefined(self):
+    def test_a_body_that_never_assigns_the_return_is_not_well_formed(self):
         entry, _ = entry_for((("affine", 2, 1),))
-        self.assertEqual(self.score(entry, "  var q: int := x;\n}\n")["verdict"], "undefined")
+        result = self.score(entry, "  var q: int := x;\n}\n")
+        self.assertEqual(result["verdict"], "not_well_formed")
+        self.assertIn("body never assigns return 'r'", result["detail"])
+        self.assertEqual(result["tests_run"], 0)
 
     def test_a_runaway_loop_is_over_budget(self):
         entry, _ = entry_for((("affine", 2, 1),))
