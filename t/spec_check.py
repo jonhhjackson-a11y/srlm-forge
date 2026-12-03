@@ -351,10 +351,10 @@ _LARGER_KEEP = ("status", "draws", "outside_requires", "completeness", "cross_co
                 "weak_witness", "cross_witness")
 
 
-def larger_inputs(task: dict, entry: dict, seed, n: int = LARGER_DRAWS, oracle=None) -> dict:
+def larger_inputs(task: dict, entry: dict, seed, n: int = LARGER_DRAWS, oracle=None, drawer=None) -> dict:
     """The check on `n` inputs larger than the examples, from a generator of its own (seeded by `seed`), so asking
     for it moves no other draw. What a verdict stores under "larger"."""
-    r = check_task(task, entry, n, random.Random(f"larger:{seed}"), oracle=oracle, drawer=beyond_drawer(len(task["params"])))
+    r = check_task(task, entry, n, random.Random(f"larger:{seed}"), oracle=oracle, drawer=drawer or beyond_drawer(len(task["params"])))
     return {**{k: r[k] for k in _LARGER_KEEP if k in r}, "requires_caps_size": caps_size(task)}
 
 

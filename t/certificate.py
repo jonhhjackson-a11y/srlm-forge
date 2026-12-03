@@ -69,7 +69,7 @@ import spec_gate                                                # noqa: E402
 import spec_given                                               # noqa: E402
 import surface                                                  # noqa: E402
 import to_python                                                # noqa: E402
-import verify_evidence                                          # noqa: E402
+import verify_probes                                            # noqa: E402
 
 STATEMENT = "https://in-toto.io/Statement/v1"
 PREDICATE = "urn:dawnr:certificate:v1"
@@ -95,6 +95,10 @@ def _artifacts(predicate: dict) -> list[tuple[str, str]]:
         out.append(("function.py", predicate["python"]["source"]))
     if predicate.get("reference python"):
         out.append(("reference.py", predicate["reference python"]))
+    if "reference python probes" in predicate:
+        evidence = [predicate["reference python probes"], (predicate.get("python") or {}).get("probes"),
+                    predicate.get("specification calls")]
+        out.append(("comparisons.json", json.dumps(evidence, sort_keys=True, separators=(",", ":"))))
     return out
 
 
@@ -167,8 +171,13 @@ def from_verify(r: dict, function: dict, **kw) -> dict | None:
     made = make(kind="verify", function=r["fn"], tests=r.get("tests") or (), shown=s, reference_python=function["code"],
                 measured=s.get("behind the specification"), **kw)
     made["predicate"]["proved"]["subject"] = "program.t"
-    made["predicate"]["reference python sampling"] = "typed integer draws v1"
+    made["predicate"]["reference python probes"] = s["probes"]
+    made["predicate"]["specification calls"] = s["specification calls"]
+    if made["predicate"]["python"]:
+        made["predicate"]["python"]["probes"] = s["python"]["probes"]
     made["predicate"]["reference python compared inputs"] = s["same as yours on"]
+    name, text = _artifacts(made["predicate"])[-1]
+    made["subject"].append({"name": name, "digest": {"sha256": digest(text)}})
     return made
 
 
@@ -206,7 +215,15 @@ def _measured_again(predicate: dict, task: dict, entry: dict | None) -> tuple[st
             return BAD, "a question's certificate needs its tests and the independent Python the specification was held against"
         if not py_sandbox.available():
             return SKIPPED, f"the recorded Python only runs in a sandbox, and {py_sandbox.why_unavailable()}"
-        v = spec_gate.judge(task, entry, code)
+        if predicate.get("kind") == "verify":
+            calls = predicate.get("specification calls")
+            if not calls:
+                if "reference python probes" in predicate and said.get("agrees with the Python on") is not None:
+                    return BAD, "the recorded specification measurement has no inputs"
+                return SKIPPED, "no specification calls were recorded"
+            v = verify_probes.measure(task, entry, code, calls)
+        else:
+            v = spec_gate.judge(task, entry, code)
         a = v.get("agreement") or {}
         if not v.get("passes"):
             return BAD, f"the specification is not supported by the recorded Python: {v.get('why')}"
@@ -230,13 +247,6 @@ def _measured_again(predicate: dict, task: dict, entry: dict | None) -> tuple[st
 def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = None) -> dict:
     """Replay a certificate. {"verdict", "steps": [{"what", "result", "detail"}], "proved here": [...], ...}.
     `prover` has answer.prove's shape; `spec` is a specification the program must keep (read_spec's task)."""
-    if (isinstance(certificate, dict) and certificate.get("predicateType") == PREDICATE
-            and isinstance(certificate.get("predicate"), dict) and certificate["predicate"].get("kind") == "verify"):
-        return verify_evidence.run("replay", certificate, jobs, spec, prover=prover)
-    return _check(certificate, prover, jobs, spec)
-
-
-def _check(certificate, prover, jobs, spec):
     steps: list[dict] = []
     out = {"verdict": FAILED, "steps": steps, "proved here": [], "function": None, "specification": []}
 
@@ -273,6 +283,8 @@ def _check(certificate, prover, jobs, spec):
             twice.append(str(s.get("name")))
         recorded[s.get("name")] = d["sha256"]
     wrong = [name for name, text in _artifacts(predicate) if recorded.get(name) != digest(text)]
+    if "comparisons.json" in recorded and "reference python probes" not in predicate:
+        wrong.append("comparisons.json")
     detail = (f"malformed subject digest for {', '.join(malformed)}" if malformed
               else f"two digests recorded for {', '.join(twice)}" if twice
               else f"{', '.join(wrong)} is not the text its digest was taken of" if wrong else "")
@@ -333,43 +345,43 @@ def _check(certificate, prover, jobs, spec):
         step("proof", OK if here else SKIPPED, said)
     out["proved here"] = here
     python = predicate.get("python") or {}
+    legacy = (predicate.get("kind") == "verify" and "reference python probes" not in predicate
+              and "reference python compared inputs" not in predicate)
     if python.get("source"):
-        if not py_sandbox.available():
+        if legacy:
+            step("python", SKIPPED, "the translation inputs were not recorded")
+        elif not py_sandbox.available():
             step("python", SKIPPED, f"it only runs in a sandbox, and {py_sandbox.why_unavailable()}")
         else:
             try:
-                r = to_python.check(task, python["source"], python.get("function") or predicate.get("function"), tests)
+                fn = python.get("function") or predicate.get("function")
+                if predicate.get("kind") == "verify":
+                    r = verify_probes.replay(task, python["source"], fn, tests, python["probes"])
+                    if r.get("agrees") and r["inputs"] != python.get("inputs"):
+                        r = {"agrees": False, "why": "the recorded translation count differs"}
+                else:
+                    r = to_python.check(task, python["source"], fn, tests)
             except Exception as error:                          # noqa: BLE001 -- a certificate's Python may be anything
                 r = {"agrees": False, "why": f"{type(error).__name__}: {error}"}
             step("python", OK if r.get("agrees") else BAD,
                  f"the same answer as the proved program on {r.get('inputs')} inputs" if r.get("agrees")
-                 else f"the Python does not answer as the proved program does ({str(r.get('why'))[:160]})")
+                 else f"the Python does not answer as the proved program does ({str(r.get('first') or r.get('why'))})")
     if predicate.get("kind") == "verify":                       # the twin beside the function it was written for
-        if not py_sandbox.available():
+        if legacy:
+            step("original", SKIPPED, "the Python comparison inputs were not recorded")
+        elif not py_sandbox.available():
             step("original", SKIPPED, f"the recorded function only runs in a sandbox, and {py_sandbox.why_unavailable()}")
         else:
             try:
-                sampling = predicate.get("reference python sampling")
-                r = to_python.check(task, predicate.get("reference python") or "", predicate.get("function"), tests,
-                                    outside=0, scalar_only=sampling in (None, "ordinary plus seeded"))
-            except Exception as error:                          # noqa: BLE001
-                r = {"agrees": False, "why": f"{type(error).__name__}: {error}"}
-            if r.get("agrees"):
-                inputs = r["inputs"]
-                expected = r["seeding"]["shared budget inputs"] if sampling is None else inputs
-                recorded = predicate.get("reference python compared inputs", expected)
-                detail = f"the recorded Python matched the t program on {inputs} compared inputs"
-                if sampling not in (None, "ordinary plus seeded", "typed integer draws v1"):
-                    step("original", BAD, f"unknown reference Python sampling method {sampling!r}")
-                elif type(recorded) is int and recorded == expected:
-                    if "reference python compared inputs" in predicate and recorded != inputs:
-                        detail += f", including the {recorded} recorded with the shared budget"
-                    step("original", OK, detail)
+                r = verify_probes.replay(task, predicate["reference python"], predicate["function"], tests,
+                                         predicate["reference python probes"])
+                count = predicate.get("reference python compared inputs")
+                if r.get("agrees") and type(count) is int and count == r["inputs"]:
+                    step("original", OK, f"the recorded Python matched the t program on {count} compared inputs")
                 else:
-                    step("original", BAD, f"{detail}. The certificate records {recorded!r}")
-            else:
-                step("original", BAD, "the program does not answer as the recorded function does"
-                     + (f" (`{r['first'][7:]}` is the program's answer)" if r.get("first") else ""))
+                    step("original", BAD, r.get("first") or r.get("why") or "the recorded comparison count differs")
+            except Exception as error:
+                step("original", BAD, f"cannot replay the recorded inputs: {error}")
     if predicate.get("measured") is not None or predicate.get("kind") in ("ask", "verify"):
         try:
             result, detail = _measured_again(predicate, task, entry)
@@ -379,7 +391,9 @@ def _check(certificate, prover, jobs, spec):
     if any(s["result"] == BAD for s in steps):
         out["verdict"] = FAILED
     else:
-        out["verdict"] = REPRODUCED if here else UNDECIDED
+        incomplete = predicate.get("kind") == "verify" and any(
+            s["result"] == SKIPPED and s["what"] in ("python", "original") for s in steps)
+        out["verdict"] = REPRODUCED if here and not incomplete else UNDECIDED
     return out
 
 
@@ -403,6 +417,8 @@ def render(report: dict) -> str:
         n = len(report["proved here"])
         head = (f"REPRODUCED: proved here by {n} prover{'s' if n != 1 else ''} ({', '.join(report['proved here'])}), "
                 f"the sabotaged twin refuted, and nothing recorded failed.")
+    elif report["verdict"] == UNDECIDED and report["proved here"]:
+        head = "UNDECIDED HERE: the t program was proved here and the Python comparison could not be replayed."
     elif report["verdict"] == UNDECIDED:
         head = "UNDECIDED HERE: nothing recorded failed, and no prover on this machine finished a proof of it."
     else:
@@ -414,7 +430,7 @@ def render(report: dict) -> str:
         subject = "the t program " if any(s["what"] == "original" for s in steps) else ""
         lines += ["", f"What it establishes: {subject}`{report['function']}` meets"] + ["  " + l for l in report["specification"]]
         lines += ["It does not establish that this specification is what was meant; that is the reader's to judge."]
-    elif report.get("function") and report.get("specification") and report["verdict"] == UNDECIDED:
+    elif report.get("function") and report.get("specification") and report["verdict"] == UNDECIDED and not report["proved here"]:
         # nothing here proved it: the specification is shown as the claim it is, not as something established
         lines += ["", f"Claimed, not established here: `{report['function']}` meets"] + ["  " + l for l in report["specification"]]
         lines += ["No prover on this machine finished a proof of it, so the claim stands unverified here."]

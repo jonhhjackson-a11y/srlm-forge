@@ -127,14 +127,18 @@ It draws them at integer positions inside collections, map keys and values,
 tuples and records as well as at integer parameters.
 It tries the selected function's boundaries first when it can identify a plain
 definition. A literal counts as probed when its exact integer occurs in a
-generated argument that ran, including inside a collection or in a refusal
+comparison argument that ran, including inside a collection or in a refusal
 check. The report counts distinct mined integers, probed integers and skipped
 integers by reason, including the draw budget. If mining fails, it gives the
-reason and runs the ordinary comparison. Verify certificates record the sampling
-method and the comparison count. Issuance and replay run the measurements with
-the same integer conversion limit, recursion limit and hash seed.
+reason and runs the ordinary comparison. A verify certificate saves the ordered
+inputs and answers as typed JSON. Replay checks those inputs against the proved
+program and the recorded Python. If the Python gives a different answer on a
+later run, replay fails and names the input. Older verify certificates without
+a record of their inputs report the Python comparison as unchecked.
 
-Seeding is a best effort to catch honest boundary mistakes. A trigger computed
+Seeding is a best effort to catch honest boundary mistakes. If the module rebinds
+a function, its source hints can miss a boundary while the sandbox still calls
+the function the module actually binds. A trigger computed
 at run time or decoy literals inside the function can hide a wrong answer.
 Only the `t` program has a proof. The Python verdict says how many inputs were
 compared. On a desktop CPU a ten-line function took one and a half to four

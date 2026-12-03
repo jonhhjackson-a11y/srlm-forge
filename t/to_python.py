@@ -8,9 +8,7 @@
 What the provers prove is the `t` program. This writes the same program in Python and checks the translation, rather
 than proving the translator: every answer's Python is run beside `t`'s reference interpreter (t/interp.py, whose
 semantics every prover's lowering follows) on the question's own tests and on up to N inputs from the interpreter's
-bounded domain that satisfy the program's `requires`. A second bounded pass adds inputs around the Python's integer
-literals. The comparison records how many inputs it adds and why it skips a literal or an input.
-The Python is shown only when every comparison agrees
+own bounded domain that satisfy the program's `requires`, and the Python is shown only when every one agrees
 (differential testing: two implementations, the same inputs, any disagreement a bug; research receipt 3a0219b3d74f).
 Dafny's own Python backend is the other route (a verified compiler's output, verbose and needing Dafny's runtime);
 this one is meant to be read.
@@ -44,24 +42,16 @@ Not translated (the answer keeps its `t` form only): a datatype the task does no
 """
 from __future__ import annotations
 
-import ast
-from collections import Counter
-import dis
 import inspect
-import io
-import itertools
 import json
 import keyword
 import sys
-import tokenize
-from decimal import Decimal
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import interp                                                   # noqa: E402
-import python_source                                            # noqa: E402
 import surface                                                  # noqa: E402
 import typed_values                                             # noqa: E402
 
@@ -1114,434 +1104,75 @@ def _t_refuses(f, *args):
 """
 
 
-def _integer_literal(node):
-    if isinstance(node, ast.Constant) and type(node.value) is int:
-        return node.value
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-        if isinstance(node.operand, ast.Constant) and type(node.operand.value) is int:
-            return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
-    return None
-
-
-def _comparison_constant(node):
-    """Read both literal bounds and integer expressions that Python folds, without running candidate code."""
-    literal = _integer_literal(node)
-    if literal is not None or isinstance(node, (ast.Name, ast.Constant)):
-        return literal
-    if any(isinstance(n, (ast.Name, ast.Yield, ast.YieldFrom, ast.Await)) for n in ast.walk(node)):
-        return None
-    code = compile(ast.Expression(node), "<comparison>", "eval")
-    ops = [op for op in dis.get_instructions(code) if op.opname not in ("RESUME", "NOP")]
-    if [op.opname for op in ops] in (["LOAD_CONST", "RETURN_VALUE"], ["LOAD_SMALL_INT", "RETURN_VALUE"], ["RETURN_CONST"]):
-        return ops[0].argval if type(ops[0].argval) is int else None
-    return None
-
-
-def _seed_tree(src):
-    try:
-        return ast.parse(src)
-    except SyntaxError as why:
-        if "integer string conversion" not in why.msg:
-            raise
-    # The sandbox can load decimals up to its default limit even when the parent uses a smaller limit.
-    # Hex preserves the exact value and its sign for deduplication without changing either process's settings.
-    digits = sys.get_int_max_str_digits()
-    tokens = []
-    for token in tokenize.generate_tokens(io.StringIO(src).readline):
-        if token.type == tokenize.NUMBER:
-            numeral = token.string.replace("_", "")
-            if digits < len(numeral) <= sys.int_info.default_max_str_digits and numeral.isdecimal():
-                token = token._replace(string=hex(int(Decimal(numeral))))
-        tokens.append(token)
-    return ast.parse(tokenize.untokenize(tokens))
-
-
-def _python_seeds(src, fn):
-    """Read the selected body's boundaries first, then the remaining module literals."""
-    tree = _seed_tree(src)
-    reason = None
-    params = {}
-    scopes = []
-    try:
-        function, _ = python_source.select_function(tree, fn)
-    except python_source.Unresolved as why:
-        reason = str(why)
-    else:
-        params = {p.arg: i for i, p in enumerate(function.args.posonlyargs + function.args.args)}
-        scopes.append((python_source.body_nodes(function), params))
-    scopes.append((ast.walk(tree), {}))
-
-    values, preferred, visited = {}, {}, set()
-    for nodes, positions in scopes:
-        bounds, literals = {}, {}
-        for node in nodes:
-            if node in visited:
-                continue
-            visited.add(node)
-            if isinstance(node, ast.Compare):
-                sides = [node.left, *node.comparators]
-                for left, right in zip(sides, sides[1:]):
-                    for side, other in ((left, right), (right, left)):
-                        value = _comparison_constant(side)
-                        if value is not None:
-                            bounds[value] = None
-                            if isinstance(other, ast.Name) and other.id in positions:
-                                preferred.setdefault(positions[other.id], {})[value] = None
-            elif (value := _integer_literal(node)) is not None:
-                literals[value] = None
-                if isinstance(node, ast.UnaryOp):
-                    visited.add(node.operand)
-        values.update(bounds)
-        values.update(literals)
-    return values, preferred, reason
-
-
-def _field_slots(parts, types, build, first, datatypes, active):
-    for i, (part, part_type) in enumerate(zip(parts, types)):
-        for fill in _integer_slots(part_type, part, first, datatypes, active):
-            yield lambda value, i=i, fill=fill: build(parts[:i] + (fill(value),) + parts[i + 1:])
-
-
-def _integer_slots(ty, base, first, datatypes, active=()):
-    """Yield a way to fill each integer leaf while keeping the other parts of this draw."""
-    if ty == "int":
-        yield lambda value: value
-        return
-    if ty in ("seq", "array", "set"):
-        ty = {"set" if ty == "set" else "seq": "int"}
-    if not isinstance(ty, dict):
-        return
-    (kind, inner), = ty.items()
-    if kind in ("seq", "set"):
-        parts = tuple(base) or (first(inner),)
-        types = (inner,) * len(parts)
-        build = tuple if kind == "seq" else frozenset
-    elif kind == "map":
-        # An empty container still has typed key and value positions for a singleton probe.
-        entries = base.items or ((first(inner[0]), first(inner[1])),)
-        parts = tuple(v for pair in entries for v in pair)
-        types = tuple(inner) * len(entries)
-        def build(items):
-            return interp.MapV.of(zip(items[::2], items[1::2]))
-    elif kind == "pair":
-        parts, types = (base.a, base.b), inner
-        def build(items):
-            return interp.Pair(*items)
-    elif kind == "tuple":
-        parts, types, build = base.items, inner, interp.Tup
-    elif kind == "datatype":
-        for ctor in datatypes[inner]["ctors"]:
-            name = ctor["name"]
-            types = [f["type"] for f in ctor.get("fields") or ()]
-            if name == base.ctor:
-                parts = base.args
-            elif inner not in active:
-                # A capped map or sequence can contain only the datatype's first constructor.
-                parts = tuple(first(t) for t in types)
-            else:
-                continue
-
-            def build(items, name=name):
-                return interp.Ctor(inner, name, items)
-
-            yield from _field_slots(parts, types, build, first, datatypes, (*active, inner))
-        return
-    else:
-        return
-    yield from _field_slots(parts, types, build, first, datatypes, active)
-
-
-def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: dict, scalar_only=False):
-    """The mixed draws in their own bounded order, including any overlap with the ordinary domain."""
-    ordinary = interp.domain(task, names, interp.MAX_POINTS)
-    # Only the sampler sees these extra literals. Its typed ladders include their neighbours,
-    # even in collections. Direct comparisons bring the relevant values to the front of each column.
-    ladders = interp.ladders({"python literals": [{"int": v} for v in literals], **task})
-    columns = []
-    for i, (_name, ty) in enumerate(names):
-        column = interp._ladder(ladders, ty)
-        if ty == "int" and i in preferred:
-            column = tuple(dict.fromkeys([*interp._around(preferred[i]), *column]))
-        columns.append(column)
-    if not all(columns):
-        return
-    keys = [name for name, _ty in names]
-    ordinary, bases = itertools.tee(ordinary)
-    boundaries = tuple(dict.fromkeys(interp._around(literals)))
-    datatypes = typed_values.datatypes_of(task)
-    first_values = {}
-
-    def first(ty):
-        key = repr(ty)
-        if key not in first_values:
-            first_values[key] = interp._ladder(ladders, ty)[0]
-        return first_values[key]
-
-    def replacements():
-        for base in bases:
-            positions = ((name, fill) for name, ty in names if not scalar_only or ty == "int"
-                         for fill in _integer_slots(ty, base[name], first, datatypes))
-            slots = list(itertools.islice(positions, interp.MAX_POINTS))
-            if slots:
-                for value in boundaries:
-                    for name, fill in slots:
-                        yield base | {name: fill(value)}
-
-    draws = [ordinary, (dict(zip(keys, row)) for row in interp._shell(columns, interp.MAX_POINTS)),
-             itertools.islice(replacements(), interp.MAX_POINTS)]
-    seen = set()
-    for group in itertools.zip_longest(*draws):
-        for env in group:
-            if env is None:
-                continue
-            key = tuple(env.values())
-            if key not in seen:
-                seen.add(key)
-                yield env
-                if len(seen) >= interp.MAX_POINTS:
-                    return
-
-
-# Text for extra assertions stays bounded even when a small seed expands to a nested collection.
-_SEED_TEXT_LIMIT = 1 << 20
-
-
-def _seed_value_budget(values, max_integer, remaining):
-    """Bound expansion before converting shared interpreter values to Python lists and literal text."""
-    def charge(v):
-        nonlocal remaining
-        remaining -= 3
-        if remaining < 0:
-            raise interp.Budget("seed assertion size")
-        if type(v) is int:
-            if max_integer is not None and abs(v) > max_integer:
-                raise Uncarried("integer digit limit")
-            remaining -= v.bit_length() // 3 + 1
-        elif isinstance(v, interp.Pair):
-            charge(v.a)
-            charge(v.b)
-        elif isinstance(v, (tuple, frozenset, interp.Ctor, interp.MapV, interp.Tup)):
-            if isinstance(v, interp.Ctor):
-                items = v.args
-            elif isinstance(v, (interp.MapV, interp.Tup)):
-                items = v.items
-            else:
-                items = v
-            if len(items) > remaining:
-                raise interp.Budget("seed assertion size")
-            for part in items:
-                charge(part)
-        if remaining < 0:
-            raise interp.Budget("seed assertion size")
-    for value in values:
-        charge(value)
-    return remaining
-
-
-def _input_integers(value):
-    """Exact integer components of a typed draw, including map keys and datatype fields."""
-    if type(value) is int:
-        yield value
-    elif isinstance(value, interp.Pair):
-        yield from _input_integers((value.a, value.b))
-    elif isinstance(value, (interp.MapV, interp.Tup)):
-        yield from _input_integers(value.items)
-    elif isinstance(value, interp.Ctor):
-        yield from _input_integers(value.args)
-    elif isinstance(value, dict):
-        yield from _input_integers(tuple(value.items()))
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        for part in value:
-            yield from _input_integers(part)
-
-
-def _empty_seeding():
-    return {"attempted": 0, "already drawn": 0, "added": 0, "refused": 0, "skipped inputs": {},
-            "mined literals": 0, "probed literals": 0, "skipped literals": {}}
-
-
-def _seed_comparisons(task, src, fn, names, n, outside, ordinary, seen, ordinary_checks, one, scalar_only):
-    """Build the optional comparisons atomically. A mining failure keeps the entire ordinary run."""
-    try:
-        # The isolated sandbox uses the default digit limit even when the parent disables its own.
-        sandbox_digits = getattr(sys.int_info, "default_max_str_digits", 0)
-        parent_digits = getattr(sys, "get_int_max_str_digits", lambda: 0)()
-        digits = min((d for d in (sandbox_digits, parent_digits) if d), default=0)
-        max_integer = 10 ** digits - 1 if digits else None
-        values, preferred, reason = _python_seeds(src, fn)
-        outcomes = {v: "not in drawn domain" for v in values if max_integer is None or abs(v) <= max_integer}
-        oversized = len(values) - len(outcomes)
-        limit = interp.MAX_POINTS
-        literals = list(itertools.islice(outcomes, limit))
-        preferred = {p: list(itertools.islice((v for v in vs if v in outcomes), limit)) for p, vs in preferred.items()}
-
-        scheduled = set(literals).union(*preferred.values())
-        for v in outcomes.keys() - scheduled:
-            outcomes[v] = "draw budget"
-
-        def observe(key, result):
-            # Raw values can become characters or disappear when the Python boundary writes a typed value.
-            reason = "argument representation" if result in ("compared", "refused") else result
-            for v in _input_integers(key):
-                if outcomes.get(v) in ("draw budget", "not in drawn domain"):
-                    outcomes[v] = reason
-
-        report = _empty_seeding()
-        report["mined literals"] = len(values)
-        if reason:
-            report["no preferred function"] = reason
-        extra, refusals = [], []
-        skipped = Counter()
-        mixed = ordinary
-        budget_exhausted = n <= 0
-        if outcomes:
-            for key, result in seen.items():
-                observe(key, result)
-        if literals and n > 0:
-            mixed = mixed_refusals = 0
-            for env in _comparison_inputs(task, names, literals, preferred, scalar_only):
-                if mixed >= n:
-                    budget_exhausted = True
-                    break
-                report["attempted"] += 1
-                key = tuple(env.values())
-                result = seen.get(key)
-                if result in ("compared", "refused"):
-                    report["already drawn"] += 1
-                elif result is None or (result == "outside requires" and mixed_refusals < outside):
-                    result = one(env, extra, refusals, outside - mixed_refusals, seeded=True, max_integer=max_integer)
-                observe(key, result)
-                if result not in ("compared", "refused"):
-                    skipped[result] += 1
-                mixed += result == "compared"
-                mixed_refusals += result == "refused"
-        if outcomes:
-            for _, _, args in itertools.chain(ordinary_checks, extra, refusals):
-                for v in _input_integers(args):
-                    if v in outcomes:
-                        outcomes[v] = None
-        tally = Counter(outcomes.values())
-        report["probed literals"] = tally.pop(None, 0)
-        if budget_exhausted or report["attempted"] >= limit:
-            unreached = tally.pop("not in drawn domain", 0)
-            if unreached:
-                tally["draw budget"] += unreached
-        if oversized:
-            tally["integer digit limit"] += oversized
-        report.update(added=len(extra), refused=len(refusals))
-        report["skipped literals"] = dict(tally)
-        report["skipped inputs"] = dict(skipped)
-        return extra, refusals, mixed, report
-    except Exception as why:
-        report = _empty_seeding()
-        report["mining error"] = type(why).__name__
-        return [], [], ordinary, report
-
-
-def _unrun(report, reason):
-    """Without sandbox verdicts no prepared probe counts as run."""
-    seeding = report["seeding"]
-    hits = seeding["probed literals"]
-    if hits:
-        seeding["skipped literals"][reason] = hits
-        seeding["probed literals"] = 0
-    report.update(inputs=0, refused=0)
-    return report
-
-
 def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int = 200,
-          per_test: int = 3, outside: int = 50, *, scalar_only=False) -> dict:
-    """Compare ordinary draws, typed variants, examples and refusals first, then append distinct seeded probes.
-    Each pass admits up to n comparisons and outside refusals in at most MAX_POINTS draws. The seeding record counts
-    overlap, added checks and the reasons a literal or input could not be used."""
+          per_test: int = 3, outside: int = 50) -> dict:
+    """Run the translation beside the interpreter, in the sandbox (t/py_sandbox.py), on the question's own tests,
+    on up to `n` inputs from the interpreter's own domain that the program's `requires` admits, and on up to
+    `outside` that it excludes, which the Python must refuse with a ValueError.
+    {"agrees": bool, "inputs": N, "refused": M, "why"?, "first"?: the first assertion that did not pass}."""
     import py_sandbox
     try:
         ins, out = _boundary_kinds(task, tests or [])
-    except Uncarried as why:
-        return {"agrees": False, "abstained": True, "inputs": 0, "seeding": _empty_seeding(),
-                "why": f"the comparison with your function cannot carry {why}"}
+    except Uncarried as why:                                    # nothing was written, so nothing is claimed
+        return {"agrees": False, "abstained": True, "inputs": 0, "why": f"the comparison with your function cannot carry {why}"}
     names = [(p["name"], p["type"]) for p in task["params"]]
-    mods = interp.heap_mods(task)
-    idx = [i for i, (name, _) in enumerate(names) if name in mods]
-    remaining_text = _SEED_TEXT_LIMIT
-
-    def assertions(env, got, heap, refusal):
-        args = [_t_value_to_py(env[p], k) for (p, _), k in zip(names, ins)]
-        if refusal:
-            line = f"assert _t_refuses({fn}, *{args!r})"
-            return line, line, args
-        want = _t_value_to_py(got, out)
-        if idx:
-            finals = [_t_value_to_py(heap[names[i][0]], "array") for i in idx]
-            call, expected = f"_t_call_heap({fn}, {args!r}, {idx!r})", repr((want, finals))
-        else:
-            call, expected = f"{fn}(*{args!r})", repr(want)
-        return f"assert {call} == {expected}", f"assert _t_same({call}, {expected})", args
-
-    def one(env, checks, refusals, refusal_slots, seeded=False, max_integer=None):
-        """Append both forms of the assertion together, or return the reason the draw was skipped."""
-        nonlocal remaining_text
-        heap = {}
+    asserts, strict, refusals = [], [], []         # `asserts` as they read (`==`); `strict` is what runs (`_t_same`)
+    def one(env: dict) -> None:
+        heap: dict = {}
         try:
-            if seeded:
-                available = _seed_value_budget(env.values(), max_integer, remaining_text)
             got, refusal = _interp_result(task, env, heap)
-            if refusal and refusal_slots <= 0:
-                return "outside requires"
-            if not refusal and got is None:
-                return "no result"
-            if seeded:
-                _seed_value_budget(itertools.chain((got,), heap.values()), max_integer, available)
+        except (interp.Undef, interp.Budget, RecursionError, ZeroDivisionError):
+            return
+        if refusal and len(refusals) < outside:
             try:
-                shown, strict, args = assertions(env, got, heap, refusal)
-            except (ValueError, TypeError, OverflowError) as why:
-                return type(why).__name__
-            if seeded:
-                size = len(shown) + len(strict)
-                if size > remaining_text:
-                    return "seed assertion size"
-                remaining_text -= size
-            (refusals if refusal else checks).append((shown, strict, args))
-            return "refused" if refusal else "compared"
-        except interp.Undef:
-            return "undefined in t"
-        except (interp.Budget, Uncarried) as why:
-            return str(why)
-        except (ZeroDivisionError, RecursionError) as why:
-            return type(why).__name__
-        except Exception as why:
-            if not seeded:
-                raise
-            return type(why).__name__
+                refusals.append(f"assert _t_refuses({fn}, *{[_t_value_to_py(env[p], k) for (p, _t), k in zip(names, ins)]!r})")
+            except (ValueError, TypeError, OverflowError):
+                pass
+        if refusal or got is None:
+            return
+        try:
+            args = [_t_value_to_py(env[p], k) for (p, _t), k in zip(names, ins)]
+            want = _t_value_to_py(got, out)
+        except (ValueError, TypeError, OverflowError):
+            return                                            # not a value a Python caller could pass (a bad code point)
+        mods = interp.heap_mods(task)
+        if mods:
+            # SPEC.md "Heap (v1)": the call's result and each modified list's contents afterwards
+            idx = [i for i, (p, _t) in enumerate(names) if p in mods]
+            finals = [_t_value_to_py(heap[names[i][0]], "array") for i in idx]
+            asserts.append(f"assert _t_call_heap({fn}, {args!r}, {idx!r}) == ({want!r}, {finals!r})")
+            strict.append(f"assert _t_same(_t_call_heap({fn}, {args!r}, {idx!r}), ({want!r}, {finals!r}))")
+            return
+        asserts.append(f"assert {fn}(*{args!r}) == {want!r}")
+        strict.append(f"assert _t_same({fn}(*{args!r}), {want!r})")
 
-    checks, refusals, seen = [], [], {}
     for env in interp.domain(task, names, interp.MAX_POINTS):
-        if len(checks) >= n:
+        if len(asserts) >= n:
             break
-        seen[tuple(env.values())] = one(env, checks, refusals, outside - len(refusals))
-    ordinary = len(checks)
+        one(env)
     if any(k.startswith("form:") for k in ins):
+        # A tuple's, a map's or a datatype's own domain is a few dozen values of 0, 1 and -1 (interp._ladder caps a
+        # product at PAIR_SHELL), so a function that differs where a component is 2, or a string is two long, would not
+        # be met. The tests' own inputs, and each with one part replaced, are compared as well.
         for env in _example_inputs(task, tests or [], ins):
-            result = one(env, checks, refusals, outside - len(refusals))
-            seen.setdefault(tuple(env.values()), result)
-    examples = [t.strip() for t in tests or [] if t.strip()]
-    extra, extra_refusals, mixed, seeding = _seed_comparisons(
-        task, src, fn, names, n, outside, ordinary, seen, itertools.chain(checks, refusals), one, scalar_only)
-    inputs = len(checks) + len(examples) + len(extra)
-    # A certificate with a shared draw budget records the mixed count plus typed variants and examples.
-    seeding["shared budget inputs"] = mixed + len(checks) - ordinary + len(examples)
-    report = {"inputs": inputs, "refused": len(refusals) + len(extra_refusals), "seeding": seeding}
-    if not checks and not extra and any(k.startswith("form:") for k in ins + [out]):
-        return dict(_unrun(report, "no domain comparison"), agrees=False, abstained=True,
-                    why="no input of the program's domain could be written as the values your function takes")
-    if not inputs:
-        return dict(_unrun(report, "no domain comparison"), agrees=False, why="no input to check on")
-    # Keep every ordinary call, including the person's examples and the refusal checks, in its original order.
-    pairs = checks + [(t, _strict_example(t), ()) for t in examples] + refusals + extra + extra_refusals
-    r = py_sandbox.run_tests(src + _REFUSES, [strict for _, strict, _ in pairs], per_test=per_test)
-    if r.get("status") != "ran":
-        _unrun(report, f"sandbox {r.get('status', 'unavailable')}")
-    if r.get("status") == "ran" and r.get("all_pass"):
-        return dict(report, agrees=True)
-    first = next((shown for (shown, _, _args), v in zip(pairs, r.get("verdicts") or []) if v != "pass"), None)
-    return dict(report, agrees=False, why=json.dumps(r)[:300], **({"first": first} if first else {}))
+            one(env)
+    if not asserts and any(k.startswith("form:") for k in ins + [out]):
+        # the tests alone say nothing about a function that is the person's own: with no input of the program's domain
+        # written as the function's Python values there is nothing to compare, and "agrees" would be a claim from nothing
+        return {"agrees": False, "abstained": True, "inputs": 0,
+                "why": "no input of the program's domain could be written as the values your function takes"}
+    # The person's own examples are run in their written forms: `assert f(x) == v` runs as `assert _t_same(f(x), v)`, so
+    # a function that passes its own example only because 1 == True (or 1 == 1.0, or a list for a tuple's subclass)
+    # does not count as agreeing.
+    own = [t.strip() for t in tests or [] if t.strip()]
+    asserts += own
+    strict += [_strict_example(t) for t in own]
+    if not asserts:
+        return {"agrees": False, "inputs": 0, "why": "no input to check on"}
+    r = py_sandbox.run_tests(src + _REFUSES, strict + refusals, per_test=per_test)
+    ok = r.get("status") == "ran" and bool(r.get("all_pass"))
+    if ok:
+        return {"agrees": True, "inputs": len(asserts), "refused": len(refusals)}
+    first = next((a for a, v in zip(asserts + refusals, r.get("verdicts") or []) if v != "pass"), None)
+    return {"agrees": False, "inputs": len(asserts), "refused": len(refusals), "why": json.dumps(r)[:300],
+            **({"first": first} if first else {})}

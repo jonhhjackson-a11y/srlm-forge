@@ -153,7 +153,7 @@ def beyond_reason(larger: dict, ordinary: dict | None = None) -> str | None:
     return why.replace("the solution's answer", "the Python's answer") if why else None
 
 
-def judge(task: dict, entry: dict, code: str | None, seed: int = 1, n: int = DRAWS, beyond: int = BEYOND_DRAWS) -> dict:
+def judge(task: dict, entry: dict, code: str | None, seed: int = 1, n: int = DRAWS, beyond: int = BEYOND_DRAWS, evidence=None) -> dict:
     """One answer: {"passes", "why", the check's result, the reported scores}. `code` is the
     model's own Python for the question, already known to pass the question's tests, or None.
     A specification that passes is then held to the same demands on `beyond` larger inputs (0: not asked)."""
@@ -164,9 +164,13 @@ def judge(task: dict, entry: dict, code: str | None, seed: int = 1, n: int = DRA
     try:
         session, oracle = _session(code, entry)
         with session:
-            result = spec_check.check_task(task, entry, n, random.Random(seed), oracle=oracle)
+            if evidence is not None:
+                oracle = evidence.oracle(oracle)
+            drawer = evidence.drawer(spec_check.draw) if evidence is not None else None
+            result = spec_check.check_task(task, entry, n, random.Random(seed), oracle=oracle, drawer=drawer)
             if beyond and passes(result):
-                larger = spec_check.larger_inputs(task, entry, seed, beyond, oracle)
+                drawer = evidence.drawer(spec_check.beyond_drawer(len(task["params"]))) if evidence is not None else None
+                larger = spec_check.larger_inputs(task, entry, seed, beyond, oracle, drawer=drawer)
     except py_sandbox.LoadError as e:
         return dict(out, passes=False, why=f"the Python does not load: {e}"[:160])
     except Exception as e:                                      # noqa: BLE001

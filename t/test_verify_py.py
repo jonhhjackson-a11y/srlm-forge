@@ -196,7 +196,8 @@ def test_the_command_writes_the_twin_its_python_and_a_certificate_that_replays(t
     assert certificate.check(c, prover=prover(lambda task: ALL))["verdict"] == certificate.FAILED
     del c["predicate"]["reference python compared inputs"]
     del c["predicate"]["proved"]["subject"]
-    assert certificate.check(c, prover=prover(lambda task: ALL))["verdict"] == certificate.REPRODUCED
+    assert certificate.check(c, prover=prover(lambda task: ALL))["verdict"] == certificate.FAILED
+    c["predicate"]["reference python compared inputs"] = inputs
     # the same certificate with another function recorded is not this twin's
     c["predicate"]["reference python"] = DOUBLE.replace("2 * n", "2 * n + (n == 5)")
     c["subject"] = [{"name": n, "digest": {"sha256": certificate.digest(x)}} for n, x in certificate._artifacts(c["predicate"])]
@@ -362,16 +363,12 @@ def test_module_guard_uses_the_name_bound_by_both_sandbox_runners(condition):
     assert verify_py.read_function(code)["fn"] == "pick"
 
 
-@pytest.mark.parametrize("prefix, tail", [
-    ("__name__ = '__main__'\n", "if __name__ == '__main__': pick = None"),
-    ("def spare(a=(__name__ := '__main__')): pass\n", "if '__main__' == __name__: pick = None"),
-    ("", "if __name__ == '__main__': pass\nelse: pick = None"),
-    ("", "if __name__ == '__main__': pass\nelse: __name__ = '__main__'\nif __name__ == '__main__': pick = None"),
-    ("", "if flag: pick = None"),
-])
-def test_a_possible_binding_in_an_executed_suite_stays_unresolved(prefix, tail):
-    with pytest.raises(verify_py.Refused):
-        verify_py.read_function(prefix + "def pick(n): return n\n" + tail, "pick")
+@needs_sandbox
+def test_comparison_calls_the_binding_the_module_installs():
+    src = "def double(n): return 2 * n\ndef other(n): return n\ndouble = other"
+    f = verify_py.read_function(src, "double")
+    assert "return 2 * n" in f["shown"]
+    assert py_sandbox.run_tests(src, ["assert double(3) == 3"])["all_pass"]
 
 
 def test_passive_statements_and_dead_suites_preserve_the_module_binding():

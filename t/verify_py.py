@@ -66,7 +66,6 @@ import interp                                                   # noqa: E402
 import proof_kind                                               # noqa: E402
 import py_sandbox                                               # noqa: E402
 import python_beside                                            # noqa: E402
-import python_source                                            # noqa: E402
 import score_levels                                             # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import spec_first                                               # noqa: E402
@@ -74,7 +73,7 @@ import spec_first_rows                                          # noqa: E402
 import surface                                                  # noqa: E402
 import to_python                                                # noqa: E402
 import typed_values                                             # noqa: E402
-import verify_evidence                                          # noqa: E402
+import verify_probes                                            # noqa: E402
 
 TEMPERATURE = 0.7
 EXAMPLES = 6                   # examples taken from the function when the person gives none
@@ -260,13 +259,28 @@ def read_function(source: str, fn: str | None = None, entry: bool = False) -> di
     except SyntaxError as error:
         raise Refused(f"the file is not Python: {error.msg} (line {error.lineno})") from None
     except Exception as error:
-        raise Refused(f"the Python source could not be parsed ({type(error).__name__})") from None
-    try:
-        node, defs = python_source.select_function(tree, fn, entry)
-    except python_source.Unresolved as why:
-        raise Refused(str(why)) from None
-    fn = node.name
-    params = node.args.posonlyargs + node.args.args
+        raise Refused(f"the Python reader raised {type(error).__name__}") from None
+    defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    if fn is None:
+        public = [n for n in defs if not n.startswith("_")]
+        if entry and len(public) > 1:
+            called = {n.id for name, d in defs.items() for n in ast.walk(d) if isinstance(n, ast.Name) and n.id != name}
+            public = [n for n in public if n not in called] if len([n for n in public if n not in called]) == 1 else public
+        if len(public) != 1:
+            raise Refused("the file has no top-level function" if not defs else
+                          f"the file has more than one function; say which with --fn ({', '.join(sorted(defs))})")
+        fn = public[0]
+    if fn not in defs:
+        raise Refused(f"the file has no top-level function `{fn}`")
+    node = defs[fn]
+    a = node.args
+    if a.vararg or a.kwarg or a.kwonlyargs:
+        raise Refused(f"`{fn}` takes *args, **kwargs or keyword-only parameters; only positional parameters are read")
+    if any(isinstance(n, (ast.Yield, ast.YieldFrom, ast.Await)) for n in ast.walk(node)):
+        raise Refused(f"`{fn}` is a generator or awaits; only a function that returns a value is read")
+    params = a.posonlyargs + a.args
+    if not params:
+        raise Refused(f"`{fn}` takes no parameter; there is nothing to specify")
     used, order = {fn}, [fn]
     for name in order:                                          # the file's own functions it calls, in call order
         for n in ast.walk(defs[name]):
@@ -281,7 +295,7 @@ def read_function(source: str, fn: str | None = None, entry: bool = False) -> di
                           + [t.name for t in getattr(node, "type_params", [])])
     return {"fn": fn, "kinds": [None if p.annotation is None else _kind(p.annotation, variables) for p in params],
             "params": [p.arg for p in params], "written": [None if p.annotation is None else ast.unparse(p.annotation) for p in params],
-            "doc": ast.get_docstring(node) or "", "shown": shown, "code": source}
+            "definition": ast.get_source_segment(source, node), "doc": ast.get_docstring(node) or "", "shown": shown, "code": source}
 
 
 def unread(function: dict) -> str | None:
@@ -380,7 +394,7 @@ def _compared(task: dict, code: str, fn: str, tests: list[str], entry: dict) -> 
         return {"agrees": False, "abstained": True,
                 "why": f"the comparison with your function cannot carry {cannot} (t/to_python.py writes no Python "
                        "value of it as the tests do); the program was not compared with your function"}
-    return verify_evidence.run("compare", task, code, fn, tests)
+    return verify_probes.check(task, code, fn, tests, outside=0)
 
 
 # The stages a function can stop at, in the order it goes through them. A refusal line names its attempt (`answer 2`,
@@ -452,7 +466,8 @@ def _shown(text: str, task: dict, row: dict, proved: int, stage: dict, same: dic
             "behind the specification": {"tests passed": len(entry["points"]), "agrees with the Python on": a.get("draws"),
                                          "drawn inputs outside its requires": a.get("outside_requires", 0),
                                          "mutated outputs rejected": a.get("completeness")},
-            "same as yours on": same["inputs"], "seeding": same.get("seeding", {}), "python": verify_evidence.run("translation", task, entry)}
+            "specification calls": stage.get("specification calls", []),
+            "same as yours on": same["inputs"], "probes": same["probes"], "seeding": same.get("seeding", {}), "python": gate.python_of(task, entry, compare=verify_probes.ordinary)}
 
 
 def _reached(error: Exception, out: dict, before: dict | None = None) -> None:
@@ -496,7 +511,7 @@ def _by_answers(out: dict, entry: dict, function: dict, student, answers: int, m
         _refuse(out, "answers", source, _gate_stage(reason), reason)
     for c in kept:
         label = f"answer {c['n']}"
-        v = verify_evidence.run("measure", c["task"], entry, code)
+        v = verify_probes.measure(c["task"], entry, code)
         out["candidates"].append({"source": label, "function": _held(v)})
         if not v["passes"]:
             a = v.get("agreement") or {}
@@ -606,7 +621,7 @@ def _by_specification(out: dict, entry: dict, function: dict, student, specs: in
                         scores=r["scores"])
     supported = []
     for k in kept:                                              # the function itself decides what a specification is worth
-        v = verify_evidence.run("measure", k["task"], entry, code)
+        v = verify_probes.measure(k["task"], entry, code)
         for judged in out["specifications"]:
             if judged["source"] == k["source"] and judged["verdict"] == "kept":
                 judged["function"] = _held(v)
@@ -692,7 +707,7 @@ def render(r: dict, drawn: bool = False) -> str:
             lines.append(f"Python seed mining failed ({seeding['mining error']}).")
         if seeding.get("no preferred function"):
             lines.append(f"Python seed placement: {seeding['no preferred function']}.")
-        for key in ("skipped literals", "skipped inputs"):
+        for key in ("skipped literals", "skipped boundaries", "skipped inputs"):
             for reason, count in seeding.get(key, {}).items():
                 lines.append(f"Python comparison {key}: {count} ({reason}).")
     if r["refused"]:
