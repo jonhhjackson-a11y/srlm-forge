@@ -25,7 +25,8 @@ The arms, one model and one temperature (0) for all:
   value     extract_docs.ask_value, the free reading `dawnr extract` makes of a text field, kept when its words
             are in a sentence as words. For X6 to X9 it was given the numbered sentences with the instruction last;
             since then it is given the schema arm's prompt over the sentences joined (X10 to X13)
-  both      extract_docs.held over that and the grammar-held reading: what `dawnr extract` shows for a text field
+  both      extract_docs.held over that and the schema-held span reading (extract_docs.ask): what `dawnr extract`
+            shows for a text field
 
 Scoring is SQuAD's own: exact match and token F1 after its normalisation (lower case, punctuation and articles
 removed), against any of the question's gold answers. A value shown for an unanswerable question is wrong.
