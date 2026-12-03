@@ -1,5 +1,6 @@
 """doc_read.py: a person's document as text for cite and extract. Read properly or refused in a sentence: a legacy
 encoding, a saved web page, a Word document, a PDF with pages (through pdftotext), a PDF with no text in it."""
+import json
 import shutil
 import zipfile
 
@@ -69,7 +70,12 @@ def test_a_pdf_is_read_page_by_page_and_a_quote_is_shown_with_its_page(tmp_path)
     sentences = extract_docs.located([f])
     total = next(s for s in sentences if "total due" in s["text"])
     assert total["page"] == 2 and total["file"] == "invoice.pdf"
-    post = lambda url, body: {"choices": [{"message": {"content": f"S{sentences.index(total) + 1}: 1,250.00"}}]}
+
+    def post(url, body):
+        assert body["response_format"]["json_schema"]["name"] == extract_docs.HELD_SCHEMA_NAME
+        reply = {"sentence": f"S{sentences.index(total) + 1}", "words": "1,250.00"}
+        return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+
     rows = extract_docs.extract("h:1", [extract_docs.read_field("total(number): the amount due")], sentences, post)
     assert rows[0]["value"] == 1250.0 and rows[0]["page"] == 2
     assert "(invoice.pdf, page 2, sentence" in extract_docs.render(rows)
