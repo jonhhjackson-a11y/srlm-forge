@@ -191,10 +191,10 @@ def spec_agreement(program: str | None, entry: dict, n: int = 200, seed: int = 0
     except Exception as e:                                        # noqa: BLE001
         return {"status": "parse", "why": str(e)[:120]}
     try:
-        r = spec_check.check_task(task, entry, n, random.Random(seed))
+        r = spec_check.comparison(task, entry, n, random.Random(seed))
     except Exception as e:                                        # noqa: BLE001
         return {"status": f"check failed: {type(e).__name__}"}
-    return {k: _jsonable(v) for k, v in r.items()}
+    return {**{k: _jsonable(v) for k, v in r.items()}, "admitted": spec_check.admission(r) is None}
 
 
 COUNTED = ("parses", "well_formed", "examples_all_pass", "got_failing_verdict", "acted_on_failure",
@@ -369,7 +369,7 @@ def main(argv=None) -> int:
                 counts["well_formed"] += judged["well_formed"]
                 counts["examples_all_pass"] += judged["examples_all_pass"]
                 counts["tests"] += tier in rl_reward.ORDER[3:]
-                counts["spec_agrees"] += judged["examples_all_pass"] and spec.get("status") == "agrees"
+                counts["spec_agrees"] += judged["examples_all_pass"] and spec.get("admitted") is True
                 counts["examples_pass_spec_disagrees"] += (judged["examples_all_pass"]
                                                            and spec.get("status") == "disagrees")
                 counts["used_tool"] += got["tool_calls"] > 0
@@ -414,7 +414,7 @@ def main(argv=None) -> int:
             # beside "pass all examples" (spec_agreement above): the honest dev number is
             # an answer that passes the shown examples AND agrees on the draws
             spec = spec_agreement(got["program"], entry, seed=tid)
-            counts["spec_agrees"] += judged["examples_all_pass"] and spec.get("status") == "agrees"
+            counts["spec_agrees"] += judged["examples_all_pass"] and spec.get("admitted") is True
             counts["examples_pass_spec_disagrees"] += judged["examples_all_pass"] and spec.get("status") == "disagrees"
             counts["spec_unchecked"] += judged["examples_all_pass"] and spec.get("status") not in ("agrees", "disagrees")
             rows_file.write(json.dumps({"set": "dev", "task_id": tid, "tier": tier, "stage": sig.get("stage"),

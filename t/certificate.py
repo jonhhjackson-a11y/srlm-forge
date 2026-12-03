@@ -204,10 +204,10 @@ def _measured_again(predicate: dict, task: dict, entry: dict | None) -> tuple[st
         a = v.get("agreement") or {}
         if not v.get("passes"):
             return BAD, f"the specification is not supported by the recorded Python: {v.get('why')}"
-        detail = (f"the specification holds at the recorded Python's answer on {a.get('draws')} drawn inputs and rejects "
-                  + (f"{100 * a['completeness']:.0f}%" if isinstance(a.get("completeness"), (int, float)) else "every judged one")
-                  + " of the wrong outputs tried")
-        for key, mine in (("agrees with the Python on", a.get("draws")), ("mutated outputs rejected", a.get("completeness"))):
+        detail = (f"the specification holds at the recorded Python's answer on {a.get('draws')} drawn inputs and "
+                  + spec_gate.mutant_report(a.get("completeness"), a.get("cross_completeness")))
+        for key, mine in (("agrees with the Python on", a.get("draws")), ("mutated outputs rejected", a.get("completeness")),
+                          ("cross outputs rejected", a.get("cross_completeness"))):
             if key in said and not _same(said[key], mine):
                 return BAD, f"{detail}; the certificate says {said[key]!r} for \"{key}\""
         return OK, detail

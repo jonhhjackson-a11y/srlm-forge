@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from test_reward_evidence import checked
 import spec_scorecard as card
 
 
@@ -36,11 +37,12 @@ class PostCompleteness(unittest.TestCase):
             (directory / "extract.json").write_text("{}")
             path = root / "report.json"
             stdout = io.StringIO()
-            points = {"points_held": 1, "points_failed": 0, "points_excluded": 0}
+
+            def compare(task, entry, n, rnd):
+                return checked(**{"completeness": None, **entry["reference"]}, exploited_by=entry["exploit"])
+
             with (patch.object(card, "HERE", root), patch.object(card.se, "pool", return_value=pool),
-                  patch.object(card.spec_check, "check_points", return_value=points),
-                  patch.object(card.spec_check, "check_task", side_effect=lambda t, e, n, rnd: e["reference"]),
-                  patch.object(card.spec_check, "exploit", side_effect=lambda t, e: {"exploited_by": e["exploit"]}),
+                  patch.object(card.spec_check, "comparison", side_effect=compare),
                   patch.object(sys, "argv", ["spec_scorecard", "--tag", "arm", "--out", str(path)]),
                   redirect_stdout(stdout)):
                 card.main()
@@ -57,7 +59,7 @@ class PostCompleteness(unittest.TestCase):
 
     def test_only_measured_answers_enter_the_rate(self):
         q, printed = self.report([
-            ({"status": "agrees", "draws": 5, "weak": True, "completeness": 0.6}, None),
+            ({"status": "agrees", "draws": 10, "weak": True, "completeness": 0.6}, None),
             ({"status": "agrees", "draws": 5, "completeness": 1.0, "cross_completeness": 0.59}, None),
             ({"status": "disagrees"}, None),
             ({"status": "no reference"}, "return zero"),

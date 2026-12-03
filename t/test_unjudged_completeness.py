@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from test_reward_evidence import checked
 import debug_rows                                               # noqa: E402
 import graded_pool                                              # noqa: E402
 import rl_reward                                                # noqa: E402
@@ -32,7 +33,7 @@ REPLY = "```t\n" + VACUOUS + "```"
 def unjudged():
     """The check's own result for `ensures true` where no wrong answer can be judged."""
     with mock.patch.object(spec_check, "mutations", lambda value: []):
-        return spec_check.check_task(surface.parse(VACUOUS), ENTRY, 50, random.Random(1))
+        return spec_check.comparison(surface.parse(VACUOUS), ENTRY, 50, random.Random(1))
 
 
 class Unjudged(unittest.TestCase):
@@ -55,16 +56,16 @@ class Unjudged(unittest.TestCase):
     def test_the_verify_gate_refuses_it_and_says_why(self):
         r = unjudged()
         self.assertFalse(spec_gate.passes(r))
-        self.assertEqual(spec_gate.reason(r), "no wrong answer could be judged against the specification")
+        self.assertEqual(spec_gate.reason(dict(r, exploited_by=None)), "no wrong answer could be judged against the specification")
 
     def test_the_gates_other_reasons_stay(self):
-        self.assertEqual(spec_gate.reason({"status": "agrees", "draws": 100, "completeness": 0.2}), "weak specification")
-        self.assertEqual(spec_gate.reason({"status": "agrees", "draws": 100, "completeness": 1.0}), "passes")
+        self.assertEqual(spec_gate.reason(checked(completeness=0.2)), "weak specification")
+        self.assertEqual(spec_gate.reason(checked()), "passes")
         self.assertEqual(spec_gate.reason({"status": "disagrees"}), "the specification is false at the Python's answer")
 
     def test_the_reference_keep_rule_refuses_it(self):
         self.assertFalse(spec_first.reference_keeps(unjudged()))
-        self.assertTrue(spec_first.reference_keeps({"status": "agrees", "draws": 100, "completeness": 0.6}))
+        self.assertTrue(spec_first.reference_keeps(checked(completeness=0.6)))
 
     def test_the_graded_pool_refuses_it_with_its_own_reason(self):
         import test_graded_pool as g

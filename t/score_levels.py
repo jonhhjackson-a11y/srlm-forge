@@ -51,23 +51,16 @@ def answer_level(tests_overall: str | None, row: dict | None, spec_status: str |
     return (proved if spec_status == "agrees" else 0), proved
 
 
-# 2026-10-01: "agrees" says the specification is true of the reference's answer on every drawn
-# input; it does not say the specification pins the answer down. The check has always also
-# measured that (`completeness`: the share of mutated outputs the ensures rejects) and only
-# reported it. SAFE keeps a specification as usable at 60% (arXiv:2410.15756, 3.2). With
-# --min-completeness an answer whose specification agrees and rejects fewer mutants than that is
-# not counted: five of the eight dev problems the 4B on v4 "proved" rest on such a specification.
-MIN_COMPLETENESS = 0.6
+# Reports use the training admission floor unless the caller asks for a stricter one.
+MIN_COMPLETENESS = spec_check.MIN_COMPLETENESS
 
 
 def tag_levels(tag: str, ids: set[int], verdicts: dict, min_completeness: float | None = None, larger: bool = False
                ) -> dict[int, tuple[int, int, bool, bool]]:
     """problem -> (level, level without the spec check, reached a task, tests passed).
 
-    `larger` (2026-10-05, t/LARGER-INPUTS-2026-10-05.md): where a verdict carries the check on inputs larger than
-    the examples and the specification does not stand there (spec_check.larger_reason), the answer is not counted.
-    Off unless asked for, so that every run registered before that day is scored by the rule it was registered
-    under; the restated scoreboard and every registration from then on ask for it."""
+    A recorded larger check also counts. With `larger`, every counted task needs a measured
+    larger check. Historical reports record the rules in use when they were produced."""
     d = se.OUT_ROOT / se.model_tag(tag)
     ext = json.loads((d / "extract.json").read_text(encoding="utf-8")) if (d / "extract.json").exists() else {}
     tests = json.loads((d / "tests.json").read_text(encoding="utf-8")) if (d / "tests.json").exists() else {}
@@ -77,11 +70,8 @@ def tag_levels(tag: str, ids: set[int], verdicts: dict, min_completeness: float 
         e, t = ext.get(str(tid), {}), tests.get(str(tid), {})
         name = t.get("name") or e.get("name") or ""
         raw = verdicts.get(f"{tag}/{name}") or {}
-        status = score_heldout.checked_spec(raw, d / "tasks" / f"{name}.json")
-        if status == "agrees" and min_completeness is not None and not spec_check.pins_down(raw, min_completeness):
-            status = "weak"                                     # accepts most wrong answers, or none was judged
-        if status == "agrees" and larger and spec_check.larger_reason(raw.get("larger"), min_completeness or 0.6, raw):
-            status = "weak"                                     # the same, once the inputs are larger than the examples
+        floor = MIN_COMPLETENESS if min_completeness is None else min_completeness
+        status = score_heldout.checked_spec(raw, d / "tasks" / f"{name}.json", floor, require_larger=larger)
         level, bare = answer_level(t.get("overall"), cells.get(name), status)
         out[tid] = (level, bare, e.get("stage") == "task", t.get("overall") == "pass")
     return out

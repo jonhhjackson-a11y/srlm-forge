@@ -4,6 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import v6_compare as compare
+from test_reward_evidence import checked
 
 
 def test_incremental_gain_with_all_floors_qualifies():
@@ -26,8 +27,9 @@ def test_more_solutions_cannot_hide_a_stronger_proof_regression_or_unsoundness()
 
 
 def test_unknown_or_weak_completeness_cannot_be_counted_as_confirmed():
-    larger = {'status': 'agrees', 'draws': compare.spec_check.MIN_LARGER, 'completeness': 1}
+    larger = {'status': 'agrees', 'outside_requires': 0, 'unjudged_draws': 0, 'draws': compare.spec_check.MIN_LARGER, 'completeness': 1}
     assert not compare.confirmed_specification({'larger': larger})
     assert not compare.confirmed_specification({'completeness': .59, 'larger': larger})
     assert not compare.confirmed_specification({'completeness': 1, 'larger': {**larger, 'draws': 0}})
-    assert compare.confirmed_specification({'completeness': 1, 'larger': larger})
+    assert not compare.confirmed_specification({'completeness': 1, 'larger': larger})
+    assert compare.confirmed_specification(checked(larger=larger))

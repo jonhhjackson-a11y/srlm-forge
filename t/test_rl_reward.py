@@ -126,7 +126,7 @@ class Tiers(unittest.TestCase):
     def test_a_proof_of_a_weak_spec_scores_below_a_full_one(self):
         s = self.sig(ADD_ONE)
         self.assertFalse(s["spec"].get("weak"))
-        weak = dict(s, spec=dict(s["spec"], weak=True))
+        weak = dict(s, spec=dict(s["spec"], completeness=0.59))
         self.assertEqual(rl_reward.tier(weak, "verified / refuted"), "proved-weak")
         self.assertLess(rl_reward.reward(weak, "verified / refuted"), rl_reward.reward(s, "verified / refuted"))
         self.assertGreater(rl_reward.reward(weak, "verified / refuted"), rl_reward.TIERS["tests"])

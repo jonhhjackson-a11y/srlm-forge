@@ -31,8 +31,7 @@ specification and a synthetic goal has no English. So for every distinct program
      every point must pass;
   3. its specification must agree with the candidate's reference solution on --n
      random draws shaped like EACH of the candidate's stated examples in turn
-     (spec_check.check_task, status "agrees" with draws > 0 for every shape) and hold
-     at the stated examples themselves (spec_check.check_points);
+     under the shared reference, domain, example and mutant checks (spec_check.admission);
   4. the program itself is EXECUTED on --n draws per stated example shape and its
      output must equal the reference's on every draw inside its own precondition
      (spec_experiment.run_point with the reference's output as the expected value).
@@ -372,28 +371,21 @@ def qualify(task: dict, entry: dict, tid: int, n: int, seed: int) -> dict:
     # table is wrong. The instrument is unchanged, only the shapes it is handed.
     points = entry.get("points") or []
     total, weak = 0, False
+    admission_refusal = None
     for shape in range(len(points)):
         rotated = {**entry, "points": points[shape:] + points[:shape]}
         rnd = random.Random(f"{seed}:{sha}:{tid}:{shape}")
-        result = spec_check.check_task(renamed, rotated, n, rnd)
+        result = spec_check.comparison(renamed, rotated, n, rnd)
         status = result.get("status")
         if status != "agrees":
             out["status"] = f"spec-{status}"
             out["shape"] = shape
             return out
-        if type(result.get("draws")) is not int or result["draws"] <= 0:
-            out["status"] = "spec-no-valid-draws"
-            out["shape"] = shape
-            return out
-        total += result["draws"]
+        refusal = spec_check.admission(result)
+        if refusal and admission_refusal is None:
+            admission_refusal = {"status": refusal, "shape": shape}
+        total += result.get("draws", 0)
         weak = weak or bool(result.get("weak"))
-    examples = spec_check.check_points(renamed, entry)
-    if type(examples.get("points_failed")) is int and examples["points_failed"] > 0:
-        out["status"] = "spec-contradicts-example"
-        return out
-    if examples.get("over_constrained") is True:
-        out["status"] = "spec-refuses-every-example"
-        return out
     # The specification agreeing with the reference is not the program agreeing with it: the
     # program is now run on draws of the same shapes and its output compared with the reference's
     # (https://arxiv.org/html/2402.04858, hindsight relabeling by realized output). Review of
@@ -402,6 +394,8 @@ def qualify(task: dict, entry: dict, tid: int, n: int, seed: int) -> dict:
     if executed["status"] != "exec-ok":
         out.update(executed)
         return out
+    if admission_refusal:
+        return dict(out, **admission_refusal)
     executed.pop("status")
     out.update(status=QUALIFIES, draws=total, shapes=len(points), task=renamed, task_sha256=sha, weak=weak,
                **executed)

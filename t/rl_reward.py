@@ -12,15 +12,14 @@ and its reward is the furthest tier it reaches:
     typed        0.10   well formed: check_wf accepts it (t's type check)
     tests        0.50   every one of the problem's own assertions passes in t's interpreter,
                         and no drawn input separates it from the problem's reference solution
-    proved-weak  0.75   clean proof with an unavailable comparison, no judged wrong output,
-                        or a rejection rate below the completeness threshold
-    proved       1.00   clean proof, and the specification agrees with the problem's reference
-                        solution on drawn inputs and pins down the answer
+    proved-weak  0.75   clean proof with insufficient reference, example, domain or mutant evidence
+    proved       1.00   clean proof and a specification admitted by spec_check.admission
 
 Both proof tiers require the tests tier and a Dafny `verified / refuted` cell (real proved,
 twin refuted). A counterexample from the reference, the problem's examples, or the lazy-program
-check caps the reward at tests. A specification pins down the answer when spec_check.pins_down
-finds at least one judged wrong output and each measured family meets its rejection threshold.
+check caps the reward at tests. The reference must pass the problem's own tests. The specification must hold at every
+example, agree on ten or more draws, admit at least half the answered draws and reject at
+least 60% of each measured mutant family. At least one family must be measured.
 
 The drawn-input tests and the proved-weak tier were added after reading 99
 answers by hand (the inspection gate, t/RL-DESIGN-2026-09-26.md): without them
@@ -48,9 +47,9 @@ seven kernels (3,066 rows): a row that is `verified / refuted` in Dafny is so in
 all seven 2,210 times of 2,260 (97.8 percent), and no row is clean in all seven
 without Dafny (0 of 806).
 
-Rewards are cached by answer hash: sha256 of the task id and the extracted t
-block, so an answer sampled twice is graded once (and run_par.py's own verdict
-cache sits under that on the proving machine).
+Cached reward measurements bind the answer, problem evidence, extraction mode and scoring
+version. A proof cell has its own identity from the kernel and canonical task. Supplied-contract
+prompts have a separate scoring version.
 """
 
 from __future__ import annotations
@@ -69,8 +68,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import loop_filter                                               # noqa: E402
+import spec_check                                               # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import surface                                                  # noqa: E402
+import typed_values                                             # noqa: E402
 
 TIERS = {"none": 0.0, "parses": 0.05, "typed": 0.10, "tests": 0.50, "proved-weak": 0.75, "proved": 1.0}
 ORDER = list(TIERS)
@@ -79,7 +80,7 @@ CLEAN = "verified / refuted"
 SPEC_DRAWS = 50
 DRAWN_TESTS = 50
 # Regrade cached signals when the measurements or the reward rules change.
-REWARD_VERSION = 5
+REWARD_VERSION = 6
 SPLIT = HERE / "out" / "loop" / "split-v5.json"
 
 
@@ -143,7 +144,6 @@ def local_signals(task_id: int, reply: str, entry: dict, spec_seed: int = 1, pro
     """Everything the CPU can say about one reply: extraction stage, tests, and
     (for a test-passing answer) the three specification checks. The t task is
     returned under "task" when the answer is well formed, for the prover."""
-    import spec_check                                         # imports the interpreter stack
     out: dict = {"task_id": int(task_id)}
     block = se.find_block(reply)
     if block is None:
@@ -179,11 +179,14 @@ def local_signals(task_id: int, reply: str, entry: dict, spec_seed: int = 1, pro
     out["points"] = len(verdicts)
     if out["tests"] == "pass":
         out["drawn"] = drawn_tests(task, entry, DRAWN_TESTS, random.Random(spec_seed))
-        spec = spec_check.check_task(task, entry, SPEC_DRAWS, random.Random(spec_seed))
-        out["spec"] = {k: spec[k] for k in ("status", "draws", "completeness", "cross_completeness") if k in spec}
+        spec = spec_check.comparison(task, entry, SPEC_DRAWS, random.Random(spec_seed))
+        # Witnesses can hold typed Python literals. Keep the measurements in the JSON reward cache.
+        witnesses = {"args", "reference_said", "weak_witness", "cross_witness", "domain_witness", "contradicts_example"}
+        out["spec"] = {k: v for k, v in spec.items() if k not in witnesses}
         out["spec"]["weak"] = not spec_check.pins_down(spec)
-        out["spec_points"] = spec_check.check_points(task, entry)
-        out["exploit"] = spec_check.exploit(task, entry).get("exploited_by")
+        out["spec_points"] = {k: spec[k] for k in ("points_held", "points_failed", "points_excluded",
+                                                   "over_constrained", "contradicts_example") if k in spec}
+        out["exploit"] = spec["exploited_by"]
     return out
 
 
@@ -211,61 +214,35 @@ def drawn_tests(task: dict, entry: dict, n: int, rnd: random.Random) -> dict:
     wrong value or a crash counts against it.
     """
     import copy
-    import spec_check
-    fn = spec_check.reference(entry["rec"], entry["fn"])
-    if fn is None:
-        return {"status": "no reference"}
+    fn, tested = spec_check.tested_reference(task, entry)
+    if tested != "pass":
+        return {"status": tested}
     points = entry["points"]
     kinds = [k for k, _v in points[0]["args"]]
     examples = [v for _k, v in points[0]["args"]]
     ekind = points[0]["expected"][0]
+    if any(p["expected"][0] != ekind for p in points):
+        return {"status": "the problem's tests disagree about their output's kind"}
     positions = spec_check.string_positions(entry)
+    nested = spec_check.nested_string_positions(entry)
+    typed = [i for i, kind in enumerate(kinds) if typed_values.is_typed(kind)]
 
-    def call(args):
-        with spec_check.deadline(2):
-            return fn(*spec_check.python_arguments(copy.deepcopy(list(args)), positions))
-
-    def as_expected(out):
-        if (ekind == "bool") != isinstance(out, bool):
-            return None
-        try:
-            value = spec_check.to_t(out, ekind)
-        except TypeError:
-            return None
-        if ekind == "int" and not isinstance(value, int):
-            return None
-        if ekind in ("seq", "seq-of-seq") and not isinstance(value, tuple):
-            return None
-        return value
-
-    for p in points:
-        try:
-            got = as_expected(call([v for _k, v in p["args"]]))
-        except BaseException:                                   # noqa: BLE001  (Timeout included)
-            return {"status": "reference does not run"}
-        try:
-            expected = se._as_interp_value(ekind, p["expected"][1])
-        except (TypeError, ValueError):
-            # the problem's own points disagree about their output's kind (the first is read as seq<seq>, a later
-            # one as a flat seq or an int: HumanEval's split_words answers with words or with a count; 7 of the
-            # teacher round's 356 training problems, 2026-10-04). as_expected's rule: no comparison, so the drawn
-            # check is unavailable here, as when the reference does not reproduce its tests
-            return {"status": "the problem's tests disagree about their output's kind"}
-        if got is None or got != expected:
-            return {"status": "reference does not reproduce its tests"}
     passed = failed = other = 0
     witness = None
     for _ in range(n):
-        args = [spec_check.draw(k, rnd, ex) for k, ex in zip(kinds, examples)]
-        if any(a is None for a in args):
+        args = [spec_check.draw(k, rnd, ex, strings=i in nested) for i, (k, ex) in enumerate(zip(kinds, examples))]
+        if any((v is None and i not in typed) or v is typed_values.NO_VALUE for i, v in enumerate(args)):
             return {"status": f"cannot draw {kinds}"}
         try:
-            want = as_expected(call(args))
-        except BaseException:                                   # noqa: BLE001
-            continue                                            # the reference refuses: undefined here
-        if want is None:
+            with spec_check.deadline(2):
+                value = fn(*spec_check.python_arguments(copy.deepcopy(args), positions, nested, typed))
+            want = value if typed_values.is_typed(ekind) else spec_check.to_t(value, ekind)
+            if not typed_values.is_typed(ekind):
+                if (ekind == "bool") != isinstance(want, bool) or not spec_check.fits_type(want, ekind):
+                    continue
+        except Exception:
             continue
-        point = {"args": [(k, a) for k, a in zip(kinds, args)], "expected": (ekind, want)}
+        point = dict(points[0], args=list(zip(kinds, args)), expected=(ekind, want))
         verdict = se.run_point(task, point)["verdict"]
         if verdict == "pass":
             passed += 1
@@ -310,7 +287,10 @@ def tier(sig: dict, proof: str | None = None) -> str:
         return "typed"
     if proof == CLEAN and spec_ok(sig):
         spec = sig.get("spec", {})
-        if spec.get("status") == "agrees" and spec.get("weak") is False:
+        drawn = sig.get("drawn", {})
+        compared = drawn.get("passed")
+        if (drawn.get("status") == "pass" and type(compared) is int and compared > 0
+                and drawn.get("failed") == 0 and spec_check.admission(spec) is None):
             return "proved"
         return "proved-weak"
     return "tests"
@@ -327,26 +307,66 @@ def needs_proof(sig: dict) -> bool:
 
 # ------------------------------------------------------------------ cache --
 
+def proof_input(task: dict) -> str:
+    """Identify the kernel and its full task, including the body and contract."""
+    return PROOF_KERNEL + ":" + hashlib.sha256(surface.canon(task).encode()).hexdigest()
+
+
+def score_input(entry: dict, promote_header: bool) -> str:
+    """Bind cached CPU measurements to the reference, tests and extraction mode."""
+    return f"{int(promote_header)}:{spec_check.reference_input(entry)}"
+
+
 class RewardCache:
     """answer key -> {"signals": ..., "proof": ...}, one JSON line per write,
     last line wins; the task body is not stored (it is re-derivable)."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, supplied: bool = False):
         self.path = Path(path)
+        self.version = "supplied-1" if supplied else REWARD_VERSION
         self.rows: dict[str, dict] = {}
+        self.proofs: dict[str, str] = {}
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     row = json.loads(line)
-                    if row.get("version", 1) == REWARD_VERSION:
+                    if row.get("proof_input") and row.get("proof"):
+                        self.proofs[row["proof_input"]] = row["proof"]
+                    version = row.get("version", 1)
+                    legacy = supplied and version in (4, 5) and "stem" in row["signals"]
+                    matches_kernel = not row.get("proof_input") or row["proof_input"].startswith(PROOF_KERNEL + ":")
+                    if (version == self.version or legacy) and matches_kernel:
                         self.rows[row["key"]] = row
 
     def get(self, key: str) -> dict | None:
         return self.rows.get(key)
 
-    def put(self, key: str, signals: dict, proof: str | None) -> None:
-        row = {"key": key, "version": REWARD_VERSION,
+    def supplied_proof(self, key: str, task: dict | None) -> str | None:
+        """Reuse a matching task, or a supplied-contract row bound to the reconstructed answer key."""
+        if task is None:
+            return None
+        proof = self.proofs.get(proof_input(task))
+        if proof is not None:
+            return proof
+        row = self.get(key)
+        if row and row["version"] in (4, 5) and row["signals"]["stage"] == "task":
+            return row["proof"]
+        return None
+
+    def save_supplied(self, key: str, sig: dict, task: dict | None, proof: str | None) -> None:
+        row = self.get(key)
+        if (not row or row["signals"] != sig or row["proof"] != proof
+                or (task and proof and row.get("proof_input") != proof_input(task))):
+            self.put(key, dict(sig, task=task), proof)
+
+    def put(self, key: str, signals: dict, proof: str | None, *, score_input: str | None = None) -> None:
+        row = {"key": key, "version": self.version,
                "signals": {k: v for k, v in signals.items() if k != "task"}, "proof": proof}
+        if score_input is not None:
+            row["score_input"] = score_input
+        if proof and signals.get("task"):
+            row["proof_input"] = proof_input(signals["task"])
+            self.proofs[row["proof_input"]] = proof
         self.rows[key] = row
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as f:
@@ -417,17 +437,23 @@ def score_many(items: list[tuple[int, str]], pool: dict, cache: RewardCache, *,
     one prover batch for the ones that need it, then the tiers. Returns one
     dict per item with key, tier, reward, signals and proof."""
     fresh: dict[str, dict] = {}
+    inputs = {tid: score_input(pool[tid], promote_header) for tid in {int(tid) for tid, _ in items}}
     keys = []
     for tid, reply in items:
         key = answer_key(tid, reply)
         keys.append(key)
-        if cache.get(key) is None and key not in fresh:
+        row = cache.get(key)
+        if (row is None or row.get("score_input") != inputs[int(tid)]) and key not in fresh:
             fresh[key] = local_signals(tid, reply, pool[int(tid)], promote_header=promote_header)
-    to_prove = {sig["task"]["name"]: (key, sig["task"]) for key, sig in fresh.items() if needs_proof(sig)}
-    cells = prove_fn({name: task for name, (_k, task) in to_prove.items()}, **prove_kw) if to_prove else {}
-    proof_of = {key: cells.get(name) for name, (key, _t) in to_prove.items()}
+    eligible = {key: sig["task"] for key, sig in fresh.items() if needs_proof(sig)}
+    proofs = {key: cache.proofs.get(proof_input(task)) for key, task in eligible.items()}
+    pending = {task["name"]: task for key, task in eligible.items() if proofs[key] is None}
+    cells = prove_fn(pending, **prove_kw) if pending else {}
     for key, sig in fresh.items():
-        cache.put(key, sig, proof_of.get(key))
+        proof = proofs.get(key)
+        if key in eligible and proof is None:
+            proof = cells.get(eligible[key]["name"])
+        cache.put(key, sig, proof, score_input=inputs[sig["task_id"]])
     out = []
     for (tid, _reply), key in zip(items, keys):
         row = cache.get(key)

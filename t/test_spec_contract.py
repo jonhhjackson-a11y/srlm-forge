@@ -8,6 +8,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "recipes"))
+from test_reward_evidence import checked
 import curate_spec_rows as curate
 import prepare_release_rows as prep
 from spec_contract import checked_contract
@@ -79,7 +80,7 @@ def test_undefined_and_circular_contract_calls_stop_before_reference_evaluation(
     task["ensures"][0]["args"][1] = {"call": {"fun": callee, "args": [{"var": "x"}]}}
     def forbidden(*args, **kwargs):
         raise AssertionError("an invalid contract reached the reference oracle")
-    monkeypatch.setattr(strict.spec_check, "check_task", forbidden)
+    monkeypatch.setattr(strict.spec_check, "comparison", forbidden)
     _tid, _index, result = strict._check((7, (0, 0), task, 1000, 0))
     assert result["status"] == "not well formed"
     assert not strict.strict_keeps(result, 0.9)
@@ -104,8 +105,8 @@ def test_strict_check_uses_promoted_header_without_changing_draws_or_oracle_resu
     monkeypatch.setitem(strict._POOL, 7, "pool-entry")
     def oracle(task, entry, draws, rnd):
         assert task == contract(1) and entry == "pool-entry" and draws == 1000
-        return {"status": "agrees", "draws": 40, "completeness": 0.95, "cross_completeness": 0.9}
-    monkeypatch.setattr(strict.spec_check, "check_task", oracle)
+        return {**checked(), "draws": 40, "completeness": 0.95, "cross_completeness": 0.9}
+    monkeypatch.setattr(strict.spec_check, "comparison", oracle)
     _, _, result = strict._check((7, (0, 0), contract(0), 1000, 0))
     assert result["static_contract_checked"] and result["header_promoted"]
     assert result["draws"] == 40 and strict.strict_keeps(result, 0.9)
@@ -116,7 +117,7 @@ def test_forged_reference_receipt_cannot_admit_an_invalid_source(tmp_path):
     task["ensures"][0]["args"][1] = {"var": "not_declared"}
     kept = tmp_path / "kept.jsonl"
     kept.write_text(json.dumps({"task_id": 7, "tasks": [task], "reference": [
-        {"status": "agrees", "draws": 1000, "completeness": 1, "cross_completeness": 1,
+        {**checked(), "draws": 1000, "completeness": 1, "cross_completeness": 1,
          "static_contract_checked": True}]}) + "\n")
     report = tmp_path / "report.json"
     report.write_text(json.dumps({"pool": "v5", "draws": 1000, "floor": 0.9,

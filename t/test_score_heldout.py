@@ -13,6 +13,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from test_reward_evidence import checked
 import score_heldout as score
 import spec_check
 import surface
@@ -77,7 +78,7 @@ class ScoreEvidenceTests(unittest.TestCase):
             "---|" * len(cols) + "\n| " + self.name + " | " + " | ".join(row) + " |\n")
 
     def evidence(self, status="agrees", draws=200, digest=None):
-        result = {"status": status, "draws": draws,
+        result = {**checked(), "status": status, "draws": draws,
                   "task_sha256": digest if digest is not None else spec_check.task_sha256(self.task)}
         (self.root / "out/spec-disagree.json").write_text(json.dumps({
             "tags": ["demo"], "disagree": [], "results": {f"demo/{self.name}": result}}))

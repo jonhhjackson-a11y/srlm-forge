@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from test_reward_evidence import checked
 import loop_dataset                                             # noqa: E402
 import mbpp_dfy                                                 # noqa: E402
 import spec_experiment as se                                    # noqa: E402
@@ -139,9 +140,9 @@ def test_the_reference_python_route_refuses_a_problem_that_is_not_on_the_trainin
 
 
 def test_the_reference_keep_rule_refuses_a_weak_specification():
-    ok = {"status": "agrees", "draws": 100, "completeness": 0.6}
+    ok = {**checked(), "draws": 100, "completeness": 0.6}
     assert spec_first.reference_keeps(ok)
-    assert not spec_first.reference_keeps({"status": "agrees", "draws": 10})        # no mutant was judged
+    assert not spec_first.reference_keeps(checked(draws=10, completeness=None))        # no mutant was judged
     assert not spec_first.reference_keeps(dict(ok, completeness=0.59))
     assert not spec_first.reference_keeps(dict(ok, completeness=0.0))
     assert not spec_first.reference_keeps(dict(ok, draws=9))

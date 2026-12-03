@@ -29,9 +29,8 @@ What differs from Clover: inputs are drawn, not shipped; no language model judge
 there is one second artifact, not five. Its stated limit holds here too: an edge case the
 Python, the tests and the specification all miss is not detected.
 
-Also reported, never deciding: SAFE's two scores on the question's own tests
-(t/spec_quality.py) and the lazy-program exploit (AlphaVerus, arXiv:2412.06176;
-spec_check.exploit).
+The comparison replays the question's tests and requires every example to be admitted.
+A lazy-program witness vetoes admission. SAFE's example scores are also reported.
 """
 from __future__ import annotations
 
@@ -52,14 +51,10 @@ import spec_experiment as se                                    # noqa: E402
 import spec_quality                                             # noqa: E402
 import typed_values                                             # noqa: E402
 
-MIN_DRAWS = 10
-MIN_COMPLETENESS = 0.6
-# INVENTED: no published number for this one. A task may state a real precondition (n >= 0, a
-# non-empty list) that excludes some drawn inputs the Python happens to answer, so the floor
-# cannot be 1; a `requires` that admits little more than the question's own examples must not
-# pass on the few draws that land inside it. Half is the floor; what it costs in right answers
-# is measured (t/PREDICT-2026-10-01-gate-without-reference.md).
-MIN_DOMAIN = 0.5
+MIN_DRAWS = spec_check.MIN_DRAWS
+MIN_COMPLETENESS = spec_check.MIN_COMPLETENESS
+MIN_DOMAIN = spec_check.MIN_DOMAIN
+domain = spec_check.domain
 DRAWS = 100
 # 2026-10-05: the same three demands on inputs larger than the question's examples (spec_check.draw_beyond). A
 # specification that spells out the cases up to the size the ordinary draws reach and says nothing after them passed
@@ -108,75 +103,66 @@ def _session(code: str, entry: dict) -> tuple[py_sandbox.Session, object]:
     return session, python_oracle(session)
 
 
-def domain(result: dict) -> float | None:
-    """Of the drawn inputs the Python answered with a value t can hold, the share the task's
-    `requires` admits."""
-    inside, outside = result.get("draws", 0), result.get("outside_requires", 0)
-    return inside / (inside + outside) if inside + outside else None
-
-
-def passes(result: dict) -> bool:
-    """The rule: agrees on at least MIN_DRAWS draws; the `requires` admits at least MIN_DOMAIN of
-    the drawn inputs the Python answers; and of the mutants judged at least MIN_COMPLETENESS are
-    rejected; a result where no mutant could be judged fails too, because nothing then shows that the
-    specification pins the answer down."""
-    if result.get("status") != "agrees" or result.get("draws", 0) < MIN_DRAWS:
-        return False
-    if domain(result) < MIN_DOMAIN:
-        return False
-    return spec_check.pins_down(result, MIN_COMPLETENESS)
-
-
-def reason(result: dict) -> str:
-    if passes(result):
-        return "passes"
-    if result.get("status") == "agrees":
-        if result.get("draws", 0) < MIN_DRAWS:
-            return "too few draws inside the requires"
-        if domain(result) < MIN_DOMAIN:
-            return "the requires excludes most drawn inputs"
-        if spec_check.no_wrong_answer_judged(result):
-            return "no wrong answer could be judged against the specification"
-        return "weak specification"
-    if result.get("status") == "disagrees":
-        return "the specification is false at the Python's answer"
-    return str(result.get("status") or "not checked")
-
-
-_KEEP = ("status", "draws", "outside_requires", "completeness", "mutants_rejected", "mutants_accepted", "skipped", "args",
-         "reference_said", "ensures", "weak_witness")
-
-
 def beyond_reason(larger: dict, ordinary: dict | None = None) -> str | None:
-    """spec_check.larger_reason in the gate's words: the answer beside the specification is a Python solution."""
+    """Explain the larger-input result in terms of the independent Python."""
     why = spec_check.larger_reason(larger, MIN_COMPLETENESS, ordinary)
     return why.replace("the solution's answer", "the Python's answer") if why else None
 
 
+def mutant_report(near: float | None, cross: float | None) -> str:
+    """Describe only the mutant families that produced a measurement."""
+    rates = [f"{100 * share:.0f}% of {family}" for share, family in
+             ((near, "near-output mutants"), (cross, "wrong outputs from other inputs")) if share is not None]
+    return "rejects " + " and ".join(rates) if rates else "has no measured mutant rejection rate"
+
+
+def passes(result: dict) -> bool:
+    """Does the independent comparison supply all the evidence for admission?"""
+    return spec_check.admission(result) is None
+
+
+def reason(result: dict) -> str:
+    refusal = spec_check.admission(result)
+    reasons = {
+        None: "passes",
+        "spec-not-agrees": ("the specification is false at the Python's answer"
+                            if result.get("status") == "disagrees" else result.get("status") or "not checked"),
+        "spec-no-valid-draws": "too few draws inside the requires",
+        "spec-agrees-on-too-few-draws": "too few draws inside the requires",
+        "spec-insufficient-domain": "the requires excludes most drawn inputs",
+        "spec-no-wrong-answer-judged": "no wrong answer could be judged against the specification",
+        "spec-too-weak": "weak specification",
+        "spec-exploited": "weak specification",
+        "spec-examples-unchecked-or-excluded": "the specification does not hold at every supplied example",
+        "spec-contradicts-example": "the specification contradicts a supplied example",
+        "spec-refuses-every-example": "the requires excludes every supplied example",
+        "spec-larger-unmeasured": "too little comparison evidence on larger inputs",
+    }
+    return reasons.get(refusal, refusal).replace("the solution's answer", "the Python's answer")
+
+
 def judge(task: dict, entry: dict, code: str | None, seed: int = 1, n: int = DRAWS, beyond: int = BEYOND_DRAWS) -> dict:
     """One answer: {"passes", "why", the check's result, the reported scores}. `code` is the
-    model's own Python for the question, already known to pass the question's tests, or None.
+    model's own Python for the question, or None. The sandbox checks its supplied assertions.
     A specification that passes is then held to the same demands on `beyond` larger inputs (0: not asked)."""
-    out = {"tests": spec_quality.scores(task, entry), "exploit": spec_check.exploit(task, entry).get("exploited_by")}
+    out = {"tests": spec_quality.scores(task, entry)}
     if code is None:
         return dict(out, passes=False, why="no test-passing Python beside it")
-    larger = None
     try:
+        asserts = entry.get("rec", {}).get("test_list")
+        tested = py_sandbox.run_tests(code, asserts).get("all_pass") is True if asserts else None
         session, oracle = _session(code, entry)
         with session:
-            result = spec_check.check_task(task, entry, n, random.Random(seed), oracle=oracle)
+            result = spec_check.comparison(task, entry, n, random.Random(seed), oracle=oracle, tests_passed=tested)
             if beyond and passes(result):
-                larger = spec_check.larger_inputs(task, entry, seed, beyond, oracle)
+                result["larger"] = spec_check.larger_inputs(task, entry, seed, beyond, oracle)
     except py_sandbox.LoadError as e:
         return dict(out, passes=False, why=f"the Python does not load: {e}"[:160])
-    except Exception as e:                                      # noqa: BLE001
+    except Exception as e:
         return dict(out, passes=False, why=f"the check raised {type(e).__name__}: {e}"[:160])
-    out = dict(out, passes=passes(result), why=reason(result), agreement={k: result[k] for k in _KEEP if k in result})
-    if larger is not None:
-        out["larger"] = {k: larger[k] for k in (*_KEEP, "requires_caps_size") if k in larger}
-        why = beyond_reason(larger, result)
-        if why:
-            out.update(passes=False, why=why)
+    out.update(passes=passes(result), why=reason(result), agreement=result, exploit=result["exploited_by"])
+    if "larger" in result:
+        out["larger"] = result["larger"]
     return out
 
 
@@ -185,8 +171,8 @@ def judge_all(task: dict, entry: dict, code: str | None, others: list[str], seed
     solutions, sampled): the answer passes only if no other solution finds its specification false.
     ClarifyGPT's code consistency check (arXiv:2310.10996): solutions that pass the same tests and answer
     an input differently read the question differently, so the question is ambiguous and the answer is
-    refused with that input and both answers, the test that would settle it. Only disagreement counts
-    against the answer; an extra solution's own domain or a weak check is the primary check's business."""
+    refused with that input and both answers, the test that would settle it. An extra solution
+    contributes an agreement only when its full check passes."""
     out = judge(task, entry, code, seed, n)
     if not out["passes"]:
         return out
@@ -194,11 +180,14 @@ def judge_all(task: dict, entry: dict, code: str | None, others: list[str], seed
     for k, other in enumerate(o for o in others if o != code):
         r = judge(task, entry, other, seed, n)
         a = r.get("agreement") or {}
+        larger = r.get("larger") or {}
+        if larger.get("status") == "disagrees":
+            a = larger
         if a.get("status") == "disagrees":
-            return dict(out, passes=False, why="the Python solutions read the question differently",
+            return dict(out, passes=False, solutions_agreeing=agreeing, why="the Python solutions read the question differently",
                         ambiguous={"args": a.get("args"), "another_solution_said": a.get("reference_said"),
                                    "solution": k + 1})
-        if a.get("status") == "agrees" and a.get("draws", 0) > 0:
+        if r["passes"]:
             agreeing += 1
     return dict(out, solutions_agreeing=agreeing)
 
@@ -214,27 +203,11 @@ def load_python(path: Path) -> dict[str, str]:
     return out
 
 
-# The fields loop_dataset.positive_rejection reads at the TOP level of a sample's
-# spec-check result. judge() nests the check result under "agreement"; this promotes
-# the ones the consumer reads.
-_LOOP_DATASET_FIELDS = ("status", "draws", "points_held", "points_failed", "over_constrained")
-
-
 def promote_for_loop_dataset(v: dict, task_id: int, pool: str) -> dict:
-    """Make judge()'s record consumable by loop_dataset.positive_rejection.
-
-    loop_dataset reads status/draws/points_*/over_constrained plus task_id and pool at the
-    TOP level (and matches on task_sha256), while judge() nests the check result under
-    "agreement". Promote those fields and add task_id/pool so spec_gate --json feeds
-    loop_dataset's --from-samples spec gate with no separate flatten step; the nested
-    "agreement" is left in place for the report's other readers. Mutates and returns v.
-    """
+    """Expose the checked inputs beside their task and pool identity for training consumers."""
     v["task_id"] = int(task_id)
     v["pool"] = pool
-    agreement = v.get("agreement") or {}
-    for f in _LOOP_DATASET_FIELDS:
-        if f in agreement:
-            v[f] = agreement[f]
+    v.update(v.get("agreement") or {})
     return v
 
 

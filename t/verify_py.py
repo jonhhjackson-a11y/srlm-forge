@@ -459,7 +459,8 @@ def _shown(text: str, task: dict, row: dict, proved: int, stage: dict, same: dic
             "specification": [l.strip() for l in text.splitlines() if l.strip().startswith(("requires ", "ensures "))],
             "behind the specification": {"tests passed": len(entry["points"]), "agrees with the Python on": a.get("draws"),
                                          "drawn inputs outside its requires": a.get("outside_requires", 0),
-                                         "mutated outputs rejected": a.get("completeness")},
+                                         "mutated outputs rejected": a.get("completeness"),
+                                         "cross outputs rejected": a.get("cross_completeness")},
             "same as yours on": same["inputs"], "python": gate.python_of(task, entry)}
 
 
@@ -680,15 +681,14 @@ def render(r: dict, drawn: bool = False) -> str:
         lines.append("NOT VERIFIED: " + r["why"] + ".")
     else:
         b = s["behind the specification"]
-        rejected = (f"{100 * b['mutated outputs rejected']:.0f}%" if isinstance(b["mutated outputs rejected"], (int, float))
-                    else "every judged one")
+        mutants = spec_gate.mutant_report(b.get("mutated outputs rejected"), b.get("cross outputs rejected"))
         outside = b.get("drawn inputs outside its requires") or 0
         lines += [f"VERIFIED: a proved twin of `{r['fn']}`: proved by {s['proved by']} of 7 provers ({', '.join(s['provers'])}); "
                   "none refutes it." + (f" Undecided: {', '.join(s['undecided'])}." if s["undecided"] else ""),
                   f"Inside its `requires` it answers as your function does on {s['same as yours on']} drawn inputs (yours ran in "
                   f"the sandbox), the {b['tests passed']} example(s) among them.",
                   f"Its specification holds at your function's answers on {b['agrees with the Python on']} drawn inputs and "
-                  f"rejects {rejected} of the wrong outputs tried."
+                  f"{mutants}."
                   + (f" Its `requires` leaves out {outside} of the inputs drawn that your function answers." if outside else "")]
         lines += [x for x in [proof_kind.said(s["program"], "verify")] if x]
         lines += ["", s["program"].rstrip(), "",

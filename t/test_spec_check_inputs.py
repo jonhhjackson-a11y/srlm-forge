@@ -72,6 +72,8 @@ def test_a_disagreement_found_earlier_on_the_same_task_is_kept_and_nothing_else_
            "c": {"status": "agrees", "task_sha256": "z"}}
     new = {"a": {"status": "agrees", "task_sha256": "x"}, "b": {"status": "agrees", "task_sha256": "new contents"},
            "c": {"status": "disagrees", "task_sha256": "z"}, "d": {"status": "agrees", "task_sha256": "w"}}
+    for row in [*old.values(), *new.values()]:
+        row.update(reference_tests="pass", reference_input="same reference")
     out = spec_check.keep_witnesses(old, new)
     assert out["a"]["status"] == "disagrees" and out["a"]["args"] == [3] and out["a"]["kept_from_an_earlier_check"]
     assert out["b"]["status"] == "agrees"                      # another task: the old witness says nothing about it

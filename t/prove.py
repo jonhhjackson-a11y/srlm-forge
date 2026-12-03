@@ -328,10 +328,13 @@ def propose(entry: dict, student, python, prompt_version: str = "s2", answers: i
         a = v.get("agreement", {})
         g = groups.setdefault(key, {"text": surface.print_task(dict(c["task"], body=[])).strip(), "written by": [],
                                     "tests": len(entry["points"]), "draws": a.get("draws"),
-                                    "completeness": a.get("completeness")})
+                                    "completeness": a.get("completeness"), "cross_completeness": a.get("cross_completeness")})
         g["written by"].append(c["n"])
-    ranked = sorted(groups.values(), key=lambda g: (-(g["completeness"] if isinstance(g["completeness"], (int, float)) else 1.0),
-                                                    -len(g["written by"]), g["written by"][0]))
+    def rank(group):
+        measured = (share for share in (group["completeness"], group["cross_completeness"]) if share is not None)
+        return -min(measured), -len(group["written by"]), group["written by"][0]
+
+    ranked = sorted(groups.values(), key=rank)
     out["specifications"] = ranked
     if not ranked:
         out["why"] = "no answer's specification could be supported without a reference"
@@ -348,9 +351,9 @@ def render_specs(r: dict) -> str:
                      f"tests and of an independently written Python solution's answers on drawn inputs. Read them: "
                      f"the one you pick is what will be proved.")
         for k, g in enumerate(specs, 1):
-            share = (f"{100 * g['completeness']:.0f}%" if isinstance(g["completeness"], (int, float)) else "every judged one")
+            mutants = spec_gate.mutant_report(g.get("completeness"), g.get("cross_completeness"))
             lines += ["", f"[{k}] written by {len(g['written by'])} of {r['answers asked']} answers; holds on {g['tests']} "
-                          f"test(s) and {g['draws']} drawn inputs; rejects {share} of the wrong results tried.", "", g["text"]]
+                          f"test(s) and {g['draws']} drawn inputs. It {mutants}.", "", g["text"]]
     if r["refused"]:
         lines += ["", f"Of {r['answers asked']} answers asked for, not used:"] + ["  " + x for x in r["refused"]]
     return "\n".join(lines)
