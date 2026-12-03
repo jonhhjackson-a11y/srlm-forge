@@ -81,7 +81,7 @@ def differs(r, fn):
     assert r["shown"] is None, r["shown"]
     (line,) = r["refused"]
     assert line.startswith("specification 1, body 1: it does not answer as your function does (`" + fn + "(*[")
-    assert line.endswith("` is the proved program's answer, not yours)"), line
+    assert line.endswith("` is the t program's answer, not yours)"), line
 
 
 def prompt_words(entry):
@@ -292,7 +292,7 @@ def test_a_map_program_that_differs_from_the_function_where_a_key_is_five_is_ref
     body = SQUARES_BODY.replace("r := r[i := i * i];", "r := r[i := i * i + i / 5];")
     bad = verify_py.by_specification(entry, f, student(fenced(SQUARES_SPEC), fenced(body)), specs=1, answers=1, prover=proving)
     differs(bad, "square_map")
-    assert "{0: 0, 1: 1, 2: 4, 3: 9, 4: 16, 5: 26}` is the proved program's answer" in bad["refused"][0]
+    assert "{0: 0, 1: 1, 2: 4, 3: 9, 4: 16, 5: 26}` is the t program's answer" in bad["refused"][0]
 
 
 @needs_sandbox

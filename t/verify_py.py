@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""t/verify_py.py -- a Python function you already have, given a proved twin (2026-10-05).
+"""t/verify_py.py -- test a Python function against a t program proved against its specification.
 
     python3 t/verify_py.py --student HOST:PORT --file F.py [--fn NAME] [--test "assert f(1) == 2" ...]
         [--whole 5] [--specs 3] [--answers 3] [--save-t OUT.t] [--save-python OUT.py] [--certificate OUT.json]
@@ -29,11 +29,10 @@ first route; the specification route stays behind it because it reached two func
                         function's own answers on drawn inputs and rejects most wrong ones (t/spec_gate.py), and a
                         body only if it answers every drawn input inside its `requires` as the function does
   the provers           the body must be proved against that specification, its sabotaged twin refuted
-  the person            the specification is printed to be read: it says what the function does, which is not
-                        always what was meant
+  the person            the specification is printed to be read: the person judges whether it describes the intended function
 
-What is established and what is not. The proof is of the `t` program. That it is the same function as the Python
-is tested on drawn inputs, not proved (VERT's property-testing level; there is no model checker for Python here).
+What is established and what is not. The provers check the `t` program. The sandbox compares the Python function with it
+on examples and bounded draws, including integers from the Python source and their neighbours.
 The examples, when none is given with --test, are taken from the function itself on small inputs of its annotated
 types, so they record what it does; a bug in it is recorded too, and shows in the specification.
 
@@ -451,9 +450,13 @@ def _false_at(spec: dict, entry: dict) -> str | None:
     return None
 
 
+def _match_verdict(fn: str, proved: int, inputs: int) -> str:
+    return f"t program proved by {proved} of 7 provers. Python `{fn}` matched it on {inputs} compared inputs."
+
+
 def _shown(text: str, task: dict, row: dict, proved: int, stage: dict, same: dict, entry: dict) -> dict:
     a = stage.get("agreement", {})
-    return {"program": text, "proved by": proved,
+    return {"program": text, "proved by": proved, "verdict": _match_verdict(entry["fn"], proved, same["inputs"]),
             "provers": sorted(k for k, cell in row.items() if cell == score_levels.VERIFIED),
             "undecided": sorted(k for k, cell in row.items() if cell != score_levels.VERIFIED), "cells": dict(row),
             "specification": [l.strip() for l in text.splitlines() if l.strip().startswith(("requires ", "ensures "))],
@@ -653,7 +656,7 @@ def _by_specification(out: dict, entry: dict, function: dict, student, specs: in
             task = surface.parse(text)
             same = _compared(task, code, fn, tests, entry)
             if not same.get("agrees"):
-                where = f" (`{same['first'][7:]}` is the proved program's answer, not yours)" if same.get("first") else ""
+                where = f" (`{same['first'][7:]}` is the t program's answer, not yours)" if same.get("first") else ""
                 _refuse(out, "specification", label, "same as the function",
                         same["why"] if same.get("abstained") else f"it does not answer as your function does{where}",
                         inputs=same.get("inputs"), first=same.get("first"))
@@ -677,24 +680,23 @@ def render(r: dict, drawn: bool = False) -> str:
         lines += ["No example was given, so these were taken from your function itself:"] + ["  " + t for t in r["tests"]] + [""]
     s = r["shown"]
     if s is None:
-        lines.append("NOT VERIFIED: " + r["why"] + ".")
+        lines.append("NO MATCH SHOWN: " + r["why"] + ".")
     else:
         b = s["behind the specification"]
         rejected = (f"{100 * b['mutated outputs rejected']:.0f}%" if isinstance(b["mutated outputs rejected"], (int, float))
                     else "every judged one")
         outside = b.get("drawn inputs outside its requires") or 0
-        lines += [f"VERIFIED: a proved twin of `{r['fn']}`: proved by {s['proved by']} of 7 provers ({', '.join(s['provers'])}); "
-                  "none refutes it." + (f" Undecided: {', '.join(s['undecided'])}." if s["undecided"] else ""),
-                  f"Inside its `requires` it answers as your function does on {s['same as yours on']} drawn inputs (yours ran in "
-                  f"the sandbox), the {b['tests passed']} example(s) among them.",
+        lines += ["MATCH: " + _match_verdict(r["fn"], s["proved by"], s["same as yours on"]),
+                  f"Provers that proved the t program: {', '.join(s['provers'])}."
+                  + (f" Undecided: {', '.join(s['undecided'])}." if s["undecided"] else ""),
+                  f"The sandbox comparison includes {b['tests passed']} example(s).",
                   f"Its specification holds at your function's answers on {b['agrees with the Python on']} drawn inputs and "
                   f"rejects {rejected} of the wrong outputs tried."
                   + (f" Its `requires` leaves out {outside} of the inputs drawn that your function answers." if outside else "")]
         lines += [x for x in [proof_kind.said(s["program"], "verify")] if x]
         lines += ["", s["program"].rstrip(), "",
-                  "Read the specification: it is what was proved, and it says what your function does, which may not be",
-                  "what you meant. The proof is of the t program above; that it is the same function as your Python is",
-                  "tested on the inputs counted here, not proved."]
+                  "Read the specification to decide whether it describes the function you intended. "
+                  "The Python function can differ on other inputs."]
     if r["refused"]:
         lines += ["", "Not used:"] + ["  " + x for x in r["refused"]]
     return "\n".join(lines)
@@ -715,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="the writer has never seen t: put the language's reference before each question")
     ap.add_argument("--max-new", type=int, default=1024, help="tokens an answer may take")
     ap.add_argument("--save-t", type=Path, metavar="FILE", help="write the proved t program here")
-    ap.add_argument("--save-python", type=Path, metavar="FILE", help="write the proved twin as Python here (it refuses what was not proved)")
+    ap.add_argument("--save-python", type=Path, metavar="FILE", help="write the tested Python translation of the proved t program here")
     ap.add_argument("--certificate", type=Path, metavar="FILE", help="write the certificate here, for `dawnr check`")
     ap.add_argument("--json", type=Path)
     a = ap.parse_args(argv)
@@ -740,9 +742,9 @@ def main(argv: list[str] | None = None) -> int:
         source = (shown.get("python") or {}).get("source")
         if source:
             a.save_python.write_text(source if source.endswith("\n") else source + "\n", encoding="utf-8")
-            print(f"\nThe proved twin written as Python to {a.save_python}")
+            print(f"\nTested Python translation of the proved t program written to {a.save_python}")
         else:
-            print(f"\nNothing written to {a.save_python}: there is no checked Python of a proved twin.", file=sys.stderr)
+            print(f"\nNothing written to {a.save_python}: no tested Python translation is available.", file=sys.stderr)
     if a.certificate:
         import certificate
         made = certificate.from_verify(r, function)
@@ -750,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
             certificate.write(a.certificate, made)
             print(f"\nCertificate written to {a.certificate}; `dawnr check` replays it on any machine, without the model.")
         else:
-            print(f"\nNothing written to {a.certificate}: nothing was verified.", file=sys.stderr)
+            print(f"\nNothing written to {a.certificate}: no proved t program with a matching Python comparison.", file=sys.stderr)
     return 0 if r["shown"] else 1
 
 

@@ -162,8 +162,12 @@ def from_verify(r: dict, function: dict, **kw) -> dict | None:
     s = r.get("shown")
     if not s:
         return None
-    return make(kind="verify", function=r["fn"], tests=r.get("tests") or (), shown=s, reference_python=function["code"],
+    # The Python returned to the caller and the caller's original Python have separate comparisons.
+    made = make(kind="verify", function=r["fn"], tests=r.get("tests") or (), shown=s, reference_python=function["code"],
                 measured=s.get("behind the specification"), **kw)
+    made["predicate"]["proved"]["subject"] = "program.t"
+    made["predicate"]["reference python compared inputs"] = s["same as yours on"]
+    return made
 
 
 def write(path: Path, certificate: dict) -> None:
@@ -307,7 +311,9 @@ def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = Non
     claimed = list((predicate.get("proved") or {}).get("by") or [])
     missing = sorted(k for k in spec_check.KERNELS if row.get(k, ABSENT) == ABSENT)
     unfinished = {k: row[k] for k in sorted(row) if k not in here and k not in missing and k not in refuting}
-    if refuting:
+    if predicate.get("kind") == "verify" and (predicate.get("proved") or {}).get("subject", "program.t") != "program.t":
+        step("proof", BAD, "the provers check program.t")
+    elif refuting:
         step("proof", BAD, f"refuted by {', '.join(refuting)}")
     else:
         said = f"proved by {', '.join(here)}, the sabotaged twin refuted" if here else "no prover here proved it"
@@ -337,10 +343,17 @@ def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = Non
                 r = to_python.check(task, predicate.get("reference python") or "", predicate.get("function"), tests, outside=0)
             except Exception as error:                          # noqa: BLE001
                 r = {"agrees": False, "why": f"{type(error).__name__}: {error}"}
-            step("original", OK if r.get("agrees") else BAD,
-                 f"inside its `requires` the program answers as the recorded function does on {r.get('inputs')} drawn inputs"
-                 if r.get("agrees") else "the program does not answer as the recorded function does"
-                 + (f" (`{r['first'][7:]}` is the program's answer)" if r.get("first") else ""))
+            if r.get("agrees"):
+                inputs = r["inputs"]
+                recorded = predicate.get("reference python compared inputs", inputs)
+                detail = f"the recorded Python matched the t program on {inputs} compared inputs"
+                if type(recorded) is int and recorded == inputs:
+                    step("original", OK, detail)
+                else:
+                    step("original", BAD, f"{detail}. The certificate records {recorded!r}")
+            else:
+                step("original", BAD, "the program does not answer as the recorded function does"
+                     + (f" (`{r['first'][7:]}` is the program's answer)" if r.get("first") else ""))
     if predicate.get("measured") is not None or predicate.get("kind") in ("ask", "verify"):
         try:
             result, detail = _measured_again(predicate, task, entry)
@@ -358,7 +371,7 @@ _WHAT = {"certificate": "the file is a certificate", "digests": "each part is th
          "program": "the program parses and is well formed", "specification": "the specification listed is the program's own",
          "specification kept": "the program keeps the given specification", "tests": "the recorded tests pass",
          "counterexample": "the search for an input that breaks the specification", "proof": "the provers on this machine",
-         "python": "the Python handed back", "original": "the function it is a twin of",
+         "python": "the Python handed back", "original": "the recorded Python function",
          "measured": "what was said of the specification"}
 
 
@@ -382,7 +395,8 @@ def render(report: dict) -> str:
     for s in steps:
         lines.append(f"  {s['result']:<16} {_WHAT.get(s['what'], s['what'])}" + (f": {s['detail']}" if s["detail"] else ""))
     if report.get("function") and report.get("specification") and report["verdict"] == REPRODUCED:
-        lines += ["", f"What it establishes: `{report['function']}` meets"] + ["  " + l for l in report["specification"]]
+        subject = "the t program " if any(s["what"] == "original" for s in steps) else ""
+        lines += ["", f"What it establishes: {subject}`{report['function']}` meets"] + ["  " + l for l in report["specification"]]
         lines += ["It does not establish that this specification is what was meant; that is the reader's to judge."]
     elif report.get("function") and report.get("specification") and report["verdict"] == UNDECIDED:
         # nothing here proved it: the specification is shown as the claim it is, not as something established

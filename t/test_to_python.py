@@ -180,6 +180,55 @@ def test_check_catches_a_translation_that_uses_pythons_division():
 
 
 @needs_sandbox
+@pytest.mark.parametrize("condition, args, budget", [
+    ("a == 40961 and b == 7", [40961, 7], 200),
+    ("a == 40961 and b == 7", [40961, 7], 20000),
+    ("-0xa001 == b and not a", [0, -40961], 200),
+    ("40960 < a < 40962 and not b", [40961, 0], 200),
+    ("not (b ^ 40961) and not a", [0, 40961], 200),
+    ("(1 << 16) == a and not b", [65536, 0], 200),
+])
+def test_python_literals_and_neighbours_reach_a_sparse_mismatch(condition, args, budget):
+    task = parse((Path(__file__).parent / "flight" / "px4_max.t").read_text())
+    source = f"def px4_max(a, b):\n    if {condition}:\n        return -1\n    return max(a, b)\n"
+    tests = ["assert px4_max(1, 2) == 2", "assert px4_max(5, 3) == 5"]
+    report = to_python.check(task, source, "px4_max", tests, n=budget, outside=0)
+    assert not report["agrees"], report
+    assert report["first"] == f"assert px4_max(*{args}) == {max(args)}"
+    assert report["inputs"] == min(budget, to_python.interp.MAX_POINTS) + len(tests)
+
+
+@needs_sandbox
+def test_a_literal_reaches_each_integer_position_within_a_wide_calls_budget():
+    task = parse("t 1\ntask pick(a: int, b: int, c: int, d: int, e: int) returns (r: int)\n"
+                 "  ensures r == a\n{\n  r := a;\n}")
+    for name in ("a", "b", "c", "d", "e"):
+        source = f"def pick(a, b, c, d, e):\n    return a + ({name} == 40961)\n"
+        report = to_python.check(task, source, "pick", n=200)
+        assert not report["agrees"] and "40961" in report["first"], (name, report)
+    source = "def pick(x, y, z, u, v):\n    return -1 if x == 40961 and 7 == v else x\n"
+    report = to_python.check(task, source, "pick", n=200)
+    assert not report["agrees"] and "40961" in report["first"] and "7]" in report["first"], report
+
+
+@needs_sandbox
+def test_a_literal_too_large_for_an_assertion_abstains():
+    if not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("this Python has no decimal conversion limit")
+    limit = sys.get_int_max_str_digits()
+    literal = "0x1" + "0" * 4300
+    source = f"def px4_max(a, b):\n    return -1 if a == {literal} else max(a, b)\n"
+    task = parse((Path(__file__).parent / "flight" / "px4_max.t").read_text())
+    try:
+        sys.set_int_max_str_digits(4300)
+        report = to_python.check(task, source, "px4_max")
+    finally:
+        sys.set_int_max_str_digits(limit)
+    assert report["abstained"] and not report["agrees"] and report["inputs"] == 0
+    assert "integer" in report["why"]
+
+
+@needs_sandbox
 def test_check_draws_only_inputs_the_requires_admits():
     task = parse(DIVMOD)                                        # requires b != 0: no input divides by zero
     source, fn = to_python.translate(task, [], "divmod_t")

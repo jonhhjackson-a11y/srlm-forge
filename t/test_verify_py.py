@@ -112,8 +112,10 @@ def test_a_specification_then_a_body_that_answers_as_the_function_does_and_is_pr
     # the model was shown the function both times: first for the specification, then for the body
     assert all("def double(n: int) -> int:" in conversation[-1]["content"] for conversation in model.asked) and len(model.asked) == 2
     text = verify_py.render(r)
-    assert text.startswith("VERIFIED: a proved twin of `double`: proved by 6 of 7 provers")
-    assert "tested on the inputs counted here, not proved" in text
+    headline = text.splitlines()[0]
+    assert "t program proved by 6 of 7 provers" in headline
+    assert f"Python `double` matched it on {s['same as yours on']} compared inputs" in headline
+    assert "proved twin of `double`" not in text and "Python `double` proved" not in text
 
 
 @needs_sandbox
@@ -123,7 +125,7 @@ def test_a_specification_false_at_the_functions_own_answers_never_reaches_a_body
     r = verify_py.by_specification(entry, function(), model, specs=2, answers=1, prover=prover(lambda task: ALL))
     assert r["shown"] is None and len(model.asked) == 2 and r["bodies asked"] == 0
     assert r["why"].startswith("no specification the model wrote holds at your function's answers")
-    assert verify_py.render(r).startswith("NOT VERIFIED: no specification the model wrote holds")
+    assert verify_py.render(r).startswith("NO MATCH SHOWN: no specification the model wrote holds")
     assert "specification 1: `r == 2 * n + 1` is false at your function's own answer `double(3) == 6`" in r["refused"]
     assert any(x.startswith("specification 2: `r >= n or r < n` says too little: it accepts 100% of the wrong results") for x in r["refused"])
 
@@ -182,7 +184,16 @@ def test_the_command_writes_the_twin_its_python_and_a_certificate_that_replays(t
     report = certificate.check(c, prover=prover(lambda task: ALL))
     assert report["verdict"] == certificate.REPRODUCED, report
     original = next(s for s in report["steps"] if s["what"] == "original")
-    assert original["result"] == "ok" and "answers as the recorded function does" in original["detail"]
+    inputs = c["predicate"]["reference python compared inputs"]
+    assert c["predicate"]["proved"]["subject"] == "program.t"
+    assert f"Python `double` matched it on {inputs} compared inputs" in said
+    assert original["result"] == "ok" and f"matched the t program on {inputs} compared inputs" in original["detail"]
+    assert "the t program `double` meets" in certificate.render(report)
+    c["predicate"]["reference python compared inputs"] = inputs + 1
+    assert certificate.check(c, prover=prover(lambda task: ALL))["verdict"] == certificate.FAILED
+    del c["predicate"]["reference python compared inputs"]
+    del c["predicate"]["proved"]["subject"]
+    assert certificate.check(c, prover=prover(lambda task: ALL))["verdict"] == certificate.REPRODUCED
     # the same certificate with another function recorded is not this twin's
     c["predicate"]["reference python"] = DOUBLE.replace("2 * n", "2 * n + (n == 5)")
     c["subject"] = [{"name": n, "digest": {"sha256": certificate.digest(x)}} for n, x in certificate._artifacts(c["predicate"])]
@@ -204,7 +215,8 @@ def test_whole_answers_are_tried_first_and_the_function_is_the_oracle_without_be
     assert all("Twice the number." in c[-1]["content"] and "return 2 * n" not in c[-1]["content"] for c in model.asked)
     assert any(x.startswith("answer 1: fails") for x in r["refused"]) and any(x.startswith("answer 2: `r >= n or r < n`") for x in r["refused"])
     text = verify_py.render(r)
-    assert text.startswith("VERIFIED: a proved twin of `double`")
+    assert text.startswith("MATCH: " + s["verdict"])
+    assert f"Python `double` matched it on {s['same as yours on']} compared inputs" in s["verdict"]
     # a one-line function is its specification written again, and the person is told what the answer then rests on
     assert "What the proof is of: the program has no loop and the specification gives its result as a formula or by cases." in text
     assert "what this answer rests on is the specification, which was held to your own function's answers" in text

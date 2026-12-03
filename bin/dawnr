@@ -7,7 +7,7 @@
 #   dawnr prove SPEC.t    a specification you wrote: the model writes the body, the provers decide [--test ...] [--save-python FILE]
 #   dawnr spec "QUESTION" --test "assert f(x) == y" [--save SPEC.t]    specifications to read and pick from
 #   dawnr ask "Write a function that doubles a number." --test "assert double(3) == 6" [--test ...] [--save-python FILE]
-#   dawnr verify FILE.py  a Python function you already have: a proved twin of it, or why not [--fn NAME] [--test ...]
+#   dawnr verify FILE.py  compare a Python function you have with a proved t program [--fn NAME] [--test ...]
 #   dawnr extract FILE... --field "total(number): the amount due"    fields from your files, each with the sentence it is in
 #   dawnr cite "QUESTION" FILE...    an answer from your files, every claim quoting one of their sentences
 #   dawnr calc "QUESTION WITH NUMBERS"    the number reasoned in words, shown when a working computed exactly gives it too
@@ -129,7 +129,7 @@ HELP
     serve) printf '%s\n' 'Usage: dawnr serve start|stop|status|api' 'Keep the local provider gateway ready, stop it, check it, or start the local HTTP API.' ;;
     prove) printf '%s\n' 'Usage: dawnr prove SPEC.t [--test "assert f(x) == y" ...] [--save-python FILE] [--certificate FILE]' 'Implement the supplied specification and check the result.' ;;
     spec) printf '%s\n' 'Usage: dawnr spec "QUESTION" --test "assert f(x) == y" [--save SPEC.t]' 'Propose specifications for you to review before implementation.' ;;
-    verify) printf '%s\n' 'Usage: dawnr verify FILE.py [--fn NAME] [--test "assert f(x) == y" ...]' 'Check an existing Python function against a generated specification.' ;;
+    verify) printf '%s\n' 'Usage: dawnr verify FILE.py [--fn NAME] [--test "assert f(x) == y" ...]' 'Test an existing Python function against a proved t program and report the compared-input count.' ;;
     check) printf '%s\n' 'Usage: dawnr check CERTIFICATE.json [--spec SPEC.t] [--json REPORT.json]' 'Replay the recorded checks using local proof tools; no model is needed.' ;;
     cite) printf '%s\n' 'Usage: dawnr cite "QUESTION" FILE [FILE ...]' 'Answer a question using quotations from the supplied documents.' ;;
     extract) printf '%s\n' 'Usage: dawnr extract FILE [FILE ...] --field "name: description" [--json OUT.json]' 'Extract fields with the source sentence for each value.' ;;

@@ -8,7 +8,8 @@
 What the provers prove is the `t` program. This writes the same program in Python and checks the translation, rather
 than proving the translator: every answer's Python is run beside `t`'s reference interpreter (t/interp.py, whose
 semantics every prover's lowering follows) on the question's own tests and on up to N inputs from the interpreter's
-own bounded domain that satisfy the program's `requires`, and the Python is shown only when every one agrees
+bounded domain, including values around the Python's integer literals, that satisfy the program's `requires`.
+The Python is shown only when every comparison agrees
 (differential testing: two implementations, the same inputs, any disagreement a bug; research receipt 3a0219b3d74f).
 Dafny's own Python backend is the other route (a verified compiler's output, verbose and needing Dafny's runtime);
 this one is meant to be read.
@@ -42,7 +43,9 @@ Not translated (the answer keeps its `t` form only): a datatype the task does no
 """
 from __future__ import annotations
 
+import ast
 import inspect
+import itertools
 import json
 import keyword
 import sys
@@ -1104,15 +1107,108 @@ def _t_refuses(f, *args):
 """
 
 
+def _integer_literal(node):
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        if isinstance(node.operand, ast.Constant) and type(node.operand.value) is int:
+            return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
+    return None
+
+
+def _comparison_constant(node):
+    """Read both literal bounds and integer expressions that Python folds, without running candidate code."""
+    if isinstance(node, ast.BinOp):
+        try:
+            constants = compile(ast.Expression(node), "<comparison>", "eval").co_consts
+        except (SyntaxError, ValueError, RecursionError):
+            return None
+        if len(constants) == 1 and type(constants[0]) is int:
+            return constants[0]
+    return _integer_literal(node)
+
+
+def _python_seeds(src: str, fn: str) -> tuple[list[int], dict]:
+    """Integer seeds and the argument positions the candidate directly compares with them."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError, RecursionError):
+        return [], {}                                           # the sandbox reports whether the source loads
+    function = next((d for d in tree.body if isinstance(d, ast.FunctionDef) and d.name == fn), None)
+    params = {a.arg: i for i, a in enumerate(function.args.posonlyargs + function.args.args)} if function else {}
+    direct = {n for n in ast.walk(function) if isinstance(n, ast.Compare)} if function else set()
+    preferred: dict = {}
+    bounds, literals = {}, {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            sides = [node.left, *node.comparators]
+            for left, right in zip(sides, sides[1:]):
+                for side, other in ((left, right), (right, left)):
+                    value = _comparison_constant(side)
+                    if value is not None:
+                        bounds[value] = None
+                        if node in direct and isinstance(other, ast.Name) and other.id in params:
+                            preferred.setdefault(params[other.id], []).append(value)
+        elif (value := _integer_literal(node)) is not None:
+            literals[value] = None
+    values = bounds | literals
+    if values:
+        # The sandbox assertions carry decimal integer literals, including the neighbours.
+        try:
+            str(max(map(abs, values)) + 1)
+        except ValueError as why:
+            raise Uncarried("a Python integer boundary too large to write in a sandbox assertion") from why
+    return list(values), preferred
+
+
+def _comparison_inputs(task: dict, names: list, literals: list[int], preferred: dict):
+    """Share the domain budget between ordinary draws and draws seeded with the Python's literals."""
+    ordinary = interp.domain(task, names, interp.MAX_POINTS)
+    if not literals:
+        yield from ordinary
+        return
+    # Only the sampler sees these extra literals. Its typed ladders include their neighbours,
+    # even in collections. Direct comparisons bring the relevant values to the front of each column.
+    ladders = interp.ladders({"python literals": [{"int": v} for v in literals], **task})
+    columns = []
+    for i, (_name, ty) in enumerate(names):
+        column = interp._ladder(ladders, ty)
+        if ty == "int" and i in preferred:
+            column = tuple(dict.fromkeys([*interp._around(preferred[i]), *column]))
+        columns.append(column)
+    positions = [name for name, ty in names if ty == "int"]
+    keys = [name for name, _ty in names]
+    draws = [ordinary, (dict(zip(keys, row)) for row in interp._shell(columns, interp.MAX_POINTS))]
+    if positions:
+        # In a wide call the Cartesian product can exhaust the budget before one argument reaches a seed.
+        # Try every boundary in each integer position while keeping the other drawn arguments together.
+        draws[0], bases = itertools.tee(ordinary)
+        boundaries = dict.fromkeys(interp._around(literals))
+        replacements = (base | {p: value} for base in bases for value in boundaries for p in positions)
+        draws.append(itertools.islice(replacements, interp.MAX_POINTS))
+    seen = set()
+    for group in itertools.zip_longest(*draws):
+        for env in group:
+            if env is None:
+                continue
+            key = tuple(env.values())
+            if key not in seen:
+                seen.add(key)
+                yield env
+                if len(seen) >= interp.MAX_POINTS:
+                    return
+
+
 def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int = 200,
           per_test: int = 3, outside: int = 50) -> dict:
     """Run the translation beside the interpreter, in the sandbox (t/py_sandbox.py), on the question's own tests,
-    on up to `n` inputs from the interpreter's own domain that the program's `requires` admits, and on up to
+    on up to `n` admitted draws from the interpreter's domain enriched with Python literal boundaries, and on up to
     `outside` that it excludes, which the Python must refuse with a ValueError.
     {"agrees": bool, "inputs": N, "refused": M, "why"?, "first"?: the first assertion that did not pass}."""
     import py_sandbox
     try:
         ins, out = _boundary_kinds(task, tests or [])
+        literals, preferred = _python_seeds(src, fn)
     except Uncarried as why:                                    # nothing was written, so nothing is claimed
         return {"agrees": False, "abstained": True, "inputs": 0, "why": f"the comparison with your function cannot carry {why}"}
     names = [(p["name"], p["type"]) for p in task["params"]]
@@ -1146,7 +1242,7 @@ def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int 
         asserts.append(f"assert {fn}(*{args!r}) == {want!r}")
         strict.append(f"assert _t_same({fn}(*{args!r}), {want!r})")
 
-    for env in interp.domain(task, names, interp.MAX_POINTS):
+    for env in _comparison_inputs(task, names, literals, preferred):
         if len(asserts) >= n:
             break
         one(env)

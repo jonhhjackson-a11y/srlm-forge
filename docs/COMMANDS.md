@@ -118,9 +118,11 @@ for a specification that holds at your function's own answers and then for a
 `t` program that meets it, and shows the pair only when that program answers
 as yours does on every input tried and the provers prove it. Annotate the
 parameters (`int`, `bool`, `str`, and lists and tuples of them such as
-`list[int]` or `list[tuple[str, int]]`) or give examples with `--test`. What you get is a proved
-twin and the specification to read; that the twin and your Python are the
-same function is tested, not proved, and the output says so. On a desktop
+`list[int]` or `list[tuple[str, int]]`) or give examples with `--test`. The verdict names the
+proved `t` program and reports how many compared inputs your Python matched,
+including your examples. The comparison
+tries integers from the Python source and their neighbours alongside the
+ordinary draws. The two functions can differ on other inputs. On a desktop
 CPU a ten-line function took one and a half to four and a half minutes. It is
 not an easier way in than a question: on 111 held-out functions in one run it
 found a proved twin for 9, where `dawnr ask` showed an answer for 7 of the same
