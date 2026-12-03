@@ -23,13 +23,10 @@ def _contract_errors(task: dict) -> list:
     The row builders preserve a recursive task's termination measure when removing
     its body. Its type and scope still need checking, but the requirement that the
     body actually self-call belongs to the later completed-program check. Retain
-    the measure and every other field; suppress only that exact structured error.
-    Spec-function bodies are present, so their termination rules still apply now.
+    the measure and every other field. The task's return will be assigned
+    by its eventual implementation. Helper bodies are present and checked.
     """
-    errors = check_wf.check_wf(task, positions={})
-    return [error for error in errors if not (
-        task.get("body") == [] and "decreases" in task
-        and error.rule == "decreases-selfcall" and error.message == "task decreases without a self-call")]
+    return check_wf.check_wf(task, positions={}, task_body_pending=True)
 
 
 def checked_contract(value: dict) -> tuple[dict, bool]:

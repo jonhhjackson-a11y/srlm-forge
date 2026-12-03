@@ -8714,6 +8714,11 @@ def spec_fun_acsl(f: dict, funs: dict, declare_only: bool = False) -> list:
             sig += [f"int *{p['name']}", f"integer {p['name']}_n"]
         else:
             sig.append(f"integer {p['name']}")
+    if f["result"] not in ("int", "bool", "seq"):
+        from tshape import shape
+        raise NotImplementedError(
+            f"framac: spec_fun {f['name']!r} has unsupported ACSL result type "
+            f"{shape(f['result'])} (SPEC.md 'Compositional types (v1)')")
     res = {"int": "integer", "bool": "boolean",
            "seq": "\\list<integer>"}[f["result"]]
     if declare_only:
@@ -11185,6 +11190,10 @@ def _exit_certificate(task: dict, twin_body: list, w: dict,
     for n, v in names.items():
         if f"t_cert_{n}" in used:
             return None
+        # interp.py's _j writes a ground constructor with its datatype name, including for loop locals.
+        if isinstance(v, str) and v.partition(".")[0] in _DTS:
+            raise NotImplementedError(
+                f"framac: loop exit witness for {n!r} needs the datatype value {v} (SPEC.md 'The twins')")
         if is_nested_seq_type(env.get(n)):
             # NESTED SEQ WITNESS, added 2026-09-10 (SPEC.md "Nested
             # sequences"): `row_max_len`'s own invariant-drop twin (exit

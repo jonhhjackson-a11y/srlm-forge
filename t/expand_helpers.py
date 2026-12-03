@@ -153,11 +153,12 @@ def expand_task(task, helpers, positions=None, file="<string>", max_nodes=100_00
 
     # This checks the original calls, so even an unused parameter's argument
     # must have its declared type and respect scope before substitution removes it.
-    errors = check_wf.check_wf(task, positions, file, expression_funs=signatures)
+    pending = task["body"] == []  # The surface parser also expands helpers in a contract awaiting its body.
+    errors = check_wf.check_wf(task, positions, file, expression_funs=signatures, task_body_pending=pending)
     if errors:
         raise ExpansionError(str(errors[0]), task, "inline-call")
     expanded = expander.expand(task)
-    errors = check_wf.check_wf(expanded, positions, file)
+    errors = check_wf.check_wf(expanded, positions, file, task_body_pending=pending)
     if errors:
         raise ExpansionError(str(errors[0]), task, "inline-expanded")
     return expanded

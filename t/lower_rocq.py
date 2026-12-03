@@ -6142,6 +6142,10 @@ class Ctx:
         if "var" in e:
             v = e["var"]
             return env.get(v, v)
+        if "call" in e:
+            raise NotImplementedError(
+                f"rocq: set-valued call to {e['call']['fun']!r} "
+                "(SPEC.md 'Finite sets (v1)')")
         if "_set" in e:
             return _set_lit(e["_set"])
         if "ite" in e:
@@ -7968,6 +7972,11 @@ def emit_spec_funs(cx: Ctx) -> str:
         # (`_has_seq_sf`'s note); out of fuel it is the empty seq
         # `(t_fill 0, 0)`, the same "any value, never reached below the
         # measure" role `0`/`false` play for int/bool.
+        if sf["result"] not in ("int", "bool", "seq") and _dt_of(sf["result"]) is None:
+            from tshape import shape
+            raise NotImplementedError(
+                f"rocq: spec_fun {f!r} has unsupported result type "
+                f"{shape(sf['result'])} (SPEC.md 'Compositional types (v1)')")
         seq_res = sf["result"] == "seq"
         res = "((Z -> Z) * Z)" if seq_res else rty(sf["result"])
         default = ("(t_fill 0, 0)" if seq_res
@@ -10896,6 +10905,16 @@ Qed.
 """
 
 
+def _recursive_default(task: dict) -> str:
+    ret_t = task["returns"][0]["type"]
+    # A recursive definition carries one result. A sequence needs both its elements and its length.
+    if ret_t == "seq" or isinstance(ret_t, dict) and "seq" in ret_t:
+        raise NotImplementedError(
+            f"rocq: self-recursive {task['name']!r} with a seq result "
+            "(SPEC.md 'Gate 3: recursion + termination')")
+    return default_term(ret_t)
+
+
 def gen_dt_rec(cx: Ctx, body: list, q: str, counter: list) -> str:
     """PREDICT T34: a task recursing on a datatype parameter `q`: the body is Rocq's own structural Fixpoint and the
     contract is proved by induction on `q`, every other parameter fixed (the tasks so far recurse with them
@@ -10912,7 +10931,7 @@ def gen_dt_rec(cx: Ctx, body: list, q: str, counter: list) -> str:
     local: dict[str, str] = {}
     obls: list = []
     cx.callpre[name] = f"{name}_t"
-    env = exec_straight(cx, body, {ret: default_term(ret_t)}, local, list(reqs), [], obls)
+    env = exec_straight(cx, body, {ret: _recursive_default(task)}, local, list(reqs), [], obls)
     expr = env[ret]
     def_txt = emit_def_lemmas(cx, name, obls, counter=counter)
     ens = ensures_text(cx, f"({name}_t {pargs})")
@@ -10956,7 +10975,7 @@ def _gen_rec_core(cx: Ctx, body: list, obls: list) -> str:
     ret = task["returns"][0]["name"]
     ret_t = task["returns"][0]["type"]
     pb, pargs = param_binders(cx)
-    default = default_term(ret_t)
+    default = _recursive_default(task)
     assert "decreases" in task, "self-recursive task without decreases"
     measure = cx.zx(task["decreases"], {}, {})
 
@@ -11840,7 +11859,7 @@ def _rec_def(cx, task, body):
     ret = task["returns"][0]["name"]
     ret_t = task["returns"][0]["type"]
     pb, pargs = param_binders(cx)
-    default = default_term(ret_t)
+    default = _recursive_default(task)
     if "decreases" not in task:
         return None
     q = _dt_struct_param(task["decreases"], task["params"])

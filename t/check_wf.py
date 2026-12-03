@@ -170,6 +170,8 @@ RULES: dict[str, str] = {
                     "in scope (Gate 1 scope rule)",
     "requires-bool": "each requires clause must be bool",
     "return-name": "return must name the task's return variable (Early exit)",
+    "return-unassigned": "every path must assign the return or end in return (v0; Early exit)",
+    "read-unassigned": "reading the return before its first assignment is ill-formed (The twins, WRONG-VAR)",
     "return-unreachable": "no statement follows a return in its block (Early exit)",
     "exit-outside-loop": "break and continue belong to a loop body (Early exits)",
     "exit-unreachable": "no statement follows a break or continue in its block (Early exits)",
@@ -1146,7 +1148,8 @@ def expression_type(expr: dict, variables: dict, functions: dict | None = None,
 
 
 def check_wf(task: dict, positions: dict | None = None,
-            file: str = "<string>", *, expression_funs: dict | None = None) -> list:
+            file: str = "<string>", *, expression_funs: dict | None = None,
+            task_body_pending: bool = False) -> list:
     """Well-formedness errors in `task` (SYNTAX.md's grammar plus SPEC.md's
     scope, typing and gate rules). With no `positions` argument (the default)
     the return is a list[str], each `"message [SPEC: rule]"`, byte-identical
@@ -1162,7 +1165,9 @@ def check_wf(task: dict, positions: dict | None = None,
     means `task` is well-formed, in either form. `expression_funs` is the
     surface elaborator's temporary signature environment for inline calls;
     it does not add definitions to the task or authorize new backend nodes.
-    The elaborator checks again without it after expansion."""
+    The elaborator checks again without it after expansion. A contract with
+    an empty task body can defer that body's assignment and recursion checks
+    until implementation. Method and spec-function bodies are checked in full."""
     errs = _Errs(positions, file)
     ver = task["t"]
     if not NAME_RE.match(task["name"]):
@@ -1304,10 +1309,11 @@ def check_wf(task: dict, positions: dict | None = None,
             _e(errs, task, "task decreases is not int or a datatype value", "task-decreases-int")
     if _self_calls(task["ensures"], task["name"]):
         _e(errs, task, "ensures references the task name (SPEC.md gate 3)", "no-self-in-ensures")
+    pending = task_body_pending and task["body"] == []
     selfrec = _self_calls(task["body"], task["name"])
     if selfrec and "decreases" not in task:
         _e(errs, task, "self-recursive body without a task decreases", "decreases-selfcall")
-    if not selfrec and "decreases" in task:
+    if not pending and not selfrec and "decreases" in task:
         _e(errs, task, "task decreases without a self-call", "decreases-selfcall")
     methods = task.get("methods", [])       # a v0 task with methods: v0-frozen above
     mnames = [m.get("name") for m in methods]
@@ -1354,6 +1360,12 @@ def check_wf(task: dict, positions: dict | None = None,
     _check_stmts(task["body"], benv, bfuns, dtypes, ver, errs, {ret["name"]},
                  lemmas=lsigs)
     _check_returns(task["body"], ret["name"], errs)
+    # An inline call may discard an argument. Check which variables it reads after substitution.
+    if not errs and expression_funs is None:
+        for method in methods:
+            _check_result_assignment(method, errs)
+        if not pending:
+            _check_result_assignment(task, errs)
     return errs
 
 
@@ -1578,6 +1590,93 @@ def _check_call_positions(body, names, errs) -> None:
             _no_method_calls(w.get("invariants", []), names, errs)
             _no_method_calls(w.get("decreases"), names, errs)
             _check_call_positions(w.get("body", []), names, errs)
+
+
+def _check_result_assignment(unit, errs):
+    """Follow paths on which the result still has no value. Locals already require an initializer."""
+    name = unit["returns"][0]["name"]
+
+    def reads(node):
+        """Check reads in evaluation order and return a known Boolean value when possible."""
+        if isinstance(node, list):
+            for child in node:
+                reads(child)
+        elif isinstance(node, dict):
+            if "bool" in node:
+                return node["bool"]
+            if "ite" in node:
+                choice = node["ite"]
+                cond = reads(choice["cond"])
+                if cond is not None:
+                    return reads(choice["then" if cond else "else"])
+                reads(choice["then"])
+                reads(choice["else"])
+            elif node.get("op") in ("and", "or"):
+                stop = node["op"] == "or"
+                unknown = False
+                for arg in node["args"]:
+                    value = reads(arg)
+                    if value is stop:
+                        return stop
+                    unknown |= value is None
+                return None if unknown else not stop
+            elif node.get("op") == "implies":
+                left, right = node["args"]
+                cond = reads(left)
+                if cond is False:
+                    return True
+                value = reads(right)
+                return value if cond is True or value is True else None
+            elif node.get("op") == "not":
+                value = reads(node["args"][0])
+                return None if value is None else not value
+            elif node == {"var": name}:
+                _e(errs, node, f"read of {name!r} before its first assignment", "read-unassigned")
+            else:
+                for child in node.values():
+                    reads(child)
+
+    def block(stmts):
+        """Can an unassigned path fall through this block, or break out of its loop?"""
+        breaks = False
+        for stmt in stmts:
+            if "if" in stmt:
+                branch = stmt["if"]
+                cond = reads(branch["cond"])
+                paths = []
+                if cond is not False:
+                    paths.append(block(branch["then"]))
+                if cond is not True:
+                    paths.append(block(branch["else"]))
+                breaks |= any(brk for _, brk in paths)
+                if not any(fall for fall, _ in paths):
+                    return False, breaks
+            elif "while" in stmt:
+                loop = stmt["while"]
+                reads(loop.get("invariants", []))
+                cond = reads(loop["cond"])
+                if cond is not False:
+                    reads(loop["decreases"])
+                    _, exits = block(loop["body"])
+                    if cond is True and not exits:
+                        return False, breaks
+            elif "par" in stmt:
+                parallel = stmt["par"]
+                reads([parallel["lo"], parallel["hi"], parallel.get("invariants", [])])
+                block(parallel["body"])
+            elif "break" in stmt:
+                return False, True
+            elif "continue" in stmt:
+                return False, breaks
+            else:
+                reads(stmt)
+                if "return" in stmt or ("assign" in stmt and stmt["assign"][0] == name):
+                    return False, breaks
+        return True, breaks
+
+    falls_through, _ = block(unit["body"])
+    if falls_through:
+        _e(errs, unit, f"return {name!r} may be unassigned at the end of the body", "return-unassigned")
 
 
 def _check_returns(body, rname, errs):
