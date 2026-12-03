@@ -58,6 +58,8 @@ from __future__ import annotations
 
 import re
 
+from interp import assigned
+
 # ===========================================================================
 # 0. The SPEC.md rule catalogue.
 #
@@ -1363,9 +1365,9 @@ def check_wf(task: dict, positions: dict | None = None,
     # An inline call may discard an argument. Check which variables it reads after substitution.
     if not errs and expression_funs is None:
         for method in methods:
-            _check_result_assignment(method, errs)
+            _check_result_assignment(method, all_methods, errs)
         if not pending:
-            _check_result_assignment(task, errs)
+            _check_result_assignment(task, all_methods | {task["name"]}, errs)
     return errs
 
 
@@ -1592,91 +1594,51 @@ def _check_call_positions(body, names, errs) -> None:
             _check_call_positions(w.get("body", []), names, errs)
 
 
-def _check_result_assignment(unit, errs):
-    """Follow paths on which the result still has no value. Locals already require an initializer."""
+def _check_result_assignment(unit, method_names, errs):
+    """Check the existence of a write and reads before control flow needs a proof."""
     name = unit["returns"][0]["name"]
+    body = unit["body"]
+    if name not in assigned(body):
+        _e(errs, unit, f"body never assigns return {name!r} or exits with return", "return-unassigned")
 
-    def reads(node):
-        """Check reads in evaluation order and return a known Boolean value when possible."""
+    def check_reads(node):
         if isinstance(node, list):
-            for child in node:
-                reads(child)
+            for item in node:
+                check_reads(item)
         elif isinstance(node, dict):
-            if "bool" in node:
-                return node["bool"]
-            if "ite" in node:
-                choice = node["ite"]
-                cond = reads(choice["cond"])
-                if cond is not None:
-                    return reads(choice["then" if cond else "else"])
-                reads(choice["then"])
-                reads(choice["else"])
-            elif node.get("op") in ("and", "or"):
-                stop = node["op"] == "or"
-                unknown = False
-                for arg in node["args"]:
-                    value = reads(arg)
-                    if value is stop:
-                        return stop
-                    unknown |= value is None
-                return None if unknown else not stop
-            elif node.get("op") == "implies":
-                left, right = node["args"]
-                cond = reads(left)
-                if cond is False:
-                    return True
-                value = reads(right)
-                return value if cond is True or value is True else None
-            elif node.get("op") == "not":
-                value = reads(node["args"][0])
-                return None if value is None else not value
-            elif node == {"var": name}:
+            if node == {"var": name}:
                 _e(errs, node, f"read of {name!r} before its first assignment", "read-unassigned")
+            elif "ite" in node:
+                check_reads(node["ite"]["cond"])
+            elif "match" in node:
+                check_reads(node["match"]["scrutinee"])
+            elif node.get("op") in ("and", "or", "implies"):
+                check_reads(node["args"][:1])
+            elif "lam" in node:
+                return
+            elif domain := node.get("forall") or node.get("exists") or node.get("comp"):
+                # An empty range or collection evaluates its bounds or source only.
+                for key in ("lo", "hi", "in", "seq"):
+                    if key in domain:
+                        check_reads(domain[key])
             else:
                 for child in node.values():
-                    reads(child)
+                    check_reads(child)
 
-    def block(stmts):
-        """Can an unassigned path fall through this block, or break out of its loop?"""
-        breaks = False
-        for stmt in stmts:
-            if "if" in stmt:
-                branch = stmt["if"]
-                cond = reads(branch["cond"])
-                paths = []
-                if cond is not False:
-                    paths.append(block(branch["then"]))
-                if cond is not True:
-                    paths.append(block(branch["else"]))
-                breaks |= any(brk for _, brk in paths)
-                if not any(fall for fall, _ in paths):
-                    return False, breaks
-            elif "while" in stmt:
-                loop = stmt["while"]
-                reads(loop.get("invariants", []))
-                cond = reads(loop["cond"])
-                if cond is not False:
-                    reads(loop["decreases"])
-                    _, exits = block(loop["body"])
-                    if cond is True and not exits:
-                        return False, breaks
-            elif "par" in stmt:
-                parallel = stmt["par"]
-                reads([parallel["lo"], parallel["hi"], parallel.get("invariants", [])])
-                block(parallel["body"])
-            elif "break" in stmt:
-                return False, True
-            elif "continue" in stmt:
-                return False, breaks
-            else:
-                reads(stmt)
-                if "return" in stmt or ("assign" in stmt and stmt["assign"][0] == name):
-                    return False, breaks
-        return True, breaks
-
-    falls_through, _ = block(unit["body"])
-    if falls_through:
-        _e(errs, unit, f"return {name!r} may be unassigned at the end of the body", "return-unassigned")
+    for stmt in body:
+        if "if" in stmt or "while" in stmt or "par" in stmt:
+            break
+        if "assign" in stmt or "return" in stmt:
+            target, value = stmt["assign"] if "assign" in stmt else stmt["return"]
+            check_reads(value)
+            if target == name:
+                break
+        elif "var" in stmt:
+            check_reads(stmt["var"]["init"])
+        elif "aset" in stmt:
+            check_reads(stmt["aset"][1:])
+        if _calls_any(stmt, method_names):
+            break
 
 
 def _check_returns(body, rname, errs):

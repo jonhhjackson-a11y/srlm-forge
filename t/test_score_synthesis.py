@@ -50,7 +50,7 @@ class ScorerTests(unittest.TestCase):
         entry, _ = entry_for((("affine", 2, 1),))
         result = self.score(entry, "  var q: int := x;\n}\n")
         self.assertEqual(result["verdict"], "not_well_formed")
-        self.assertIn("return 'r' may be unassigned", result["detail"])
+        self.assertIn("body never assigns return 'r'", result["detail"])
         self.assertEqual(result["tests_run"], 0)
 
     def test_a_runaway_loop_is_over_budget(self):

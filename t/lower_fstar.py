@@ -3059,7 +3059,10 @@ class Ctx:
         if op in ARITH:
             a, b = (self.zx(x, env, local) for x in e["args"])
             return f"({a} {ARITH[op]} {b})"
-        raise ValueError(f"t -> fstar: not an int expression: {op!r}")
+        construct = "rational literal" if "rat" in e else op or next(iter(e), "empty expression")
+        section = "Exact rationals (v1)" if "rat" in e or op == "toreal" else "Compositional types (v1)"
+        raise NotImplementedError(
+            f"fstar: cannot render {construct!r} as an integer expression (SPEC.md '{section}')")
 
     def bx(self, e: dict, env: dict, local: dict) -> str:
         """Computational bool. && and || short-circuit in F* exactly as t's
@@ -4432,10 +4435,6 @@ def emit_spec_fun(cx: Ctx, sf: dict) -> str:
     binders = " ".join(f"({p['name']}:{_tystr(p['type'])})" for p in sf["params"])
     if isinstance(sf["result"], dict) and _dt_of(sf["result"]) is None:
         raise NotImplementedError("fstar lowering: a spec_fun whose result is a pair or a nested seq is not lowered yet")
-    if sf["result"] == "real":
-        raise NotImplementedError(
-            f"fstar: spec_fun {sf['name']!r} has an unsupported real result "
-            "(SPEC.md 'Exact rationals (v1)')")
     # SPEC.md "Seq-valued spec_funs (v1)" (2026-09-27): a spec_fun whose
     # result is a seq is the same `let rec ... : Tot (Seq.seq int)
     # (decreases m)` an int one is, its body rendered by `sx` (F* tutorial,

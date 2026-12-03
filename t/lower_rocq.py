@@ -6169,7 +6169,9 @@ class Ctx:
         if op == "inter":
             a, b = e["args"]
             return f"(S.inter {self.stx(a, env, local)} {self.stx(b, env, local)})"
-        raise ValueError(f"t v1 -> rocq: not a set expression: {op!r}")
+        construct = op or next(iter(e), "empty expression")
+        raise NotImplementedError(
+            f"rocq: cannot render {construct!r} as a set expression (SPEC.md 'Finite sets (v1)')")
 
     def call(self, e: dict, env: dict, local: dict) -> str:
         c = e["call"]
@@ -6258,7 +6260,10 @@ class Ctx:
         if op == "sum":
             fn, ln = self.seq_fn(e["args"][0], env, local)
             return f"(t_sum {fn} {ln})"
-        raise ValueError(f"t v1 -> rocq: not an int expression: {op!r}")
+        construct = op or next(iter(e), "empty expression")
+        raise NotImplementedError(
+            f"rocq: cannot render {construct!r} as an integer expression "
+            "(SPEC.md 'Compositional types (v1)')")
 
     def anyall_parts(self, e: dict, env: dict, local: dict) -> tuple[str, str]:
         """(length, predicate) of any/all over a comprehension of a seq (PREDICT T10): the predicate at each index of
@@ -7972,11 +7977,6 @@ def emit_spec_funs(cx: Ctx) -> str:
         # (`_has_seq_sf`'s note); out of fuel it is the empty seq
         # `(t_fill 0, 0)`, the same "any value, never reached below the
         # measure" role `0`/`false` play for int/bool.
-        if sf["result"] not in ("int", "bool", "seq") and _dt_of(sf["result"]) is None:
-            from tshape import shape
-            raise NotImplementedError(
-                f"rocq: spec_fun {f!r} has unsupported result type "
-                f"{shape(sf['result'])} (SPEC.md 'Compositional types (v1)')")
         seq_res = sf["result"] == "seq"
         res = "((Z -> Z) * Z)" if seq_res else rty(sf["result"])
         default = ("(t_fill 0, 0)" if seq_res
