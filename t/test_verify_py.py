@@ -375,3 +375,27 @@ def test_passive_statements_and_dead_suites_preserve_the_module_binding():
     code = ("if False: __name__ = '__main__'\ndef pick(n): return n\n"
             "global unused\nunused: int\nwhile False: pick = None\nfor unused in (): pick = None\nassert True\nif True:\n if __name__ == '__main__': pick = None\n")
     assert verify_py.read_function(code, "pick")["fn"] == "pick"
+
+
+@needs_sandbox
+@pytest.mark.parametrize("code, signature, result, tests", [
+    ("def pick(x): return (0,) if isinstance(x, tuple) else [0]", "x: seq", "[0]",
+     ["assert pick([0]) == [0]", "assert pick((0,)) == (0,)"]),
+    ("def pick(x): return chr(0xd800)", "x: int", "55296", [r"assert pick(0) == '\ud800'"]),
+], ids=["list-and-tuple", "surrogate"])
+def test_verify_writes_and_replays_the_examples_it_matched(tmp_path, monkeypatch, capsys, code, signature, result, tests):
+    source = tmp_path / "pick.py"
+    source.write_text(code, encoding="utf-8")
+    out = tmp_path / "certificate.json"
+    returns = "seq" if result == "[0]" else "int"
+    program = f"t 1\ntask pick({signature}) returns (r: {returns})\n  ensures r == {result}\n{{\n r := {result};\n}}\n"
+    model = student("```t\n" + program + "```")
+    monkeypatch.setattr(verify_py.python_beside, "api_decode", lambda *a, **kw: model)
+    verify = verify_py.verify
+    monkeypatch.setattr(verify_py, "verify", lambda *a, **kw: verify(*a, **kw, prover=prover(lambda task: ALL)))
+    args = [arg for line in tests for arg in ("--test", line)]
+    assert verify_py.main(["--student", "unused:1", "--file", str(source), "--certificate", str(out), *args]) == 0
+    assert "MATCH:" in capsys.readouterr().out
+    statement = json.loads(out.read_text(encoding="utf-8"))
+    replay = certificate.check(statement, prover=prover(lambda task: ALL))
+    assert replay["verdict"] == certificate.REPRODUCED, [s for s in replay["steps"] if s["result"] == certificate.BAD]

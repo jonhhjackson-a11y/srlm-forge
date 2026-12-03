@@ -49,6 +49,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -79,8 +80,32 @@ REPRODUCED, FAILED, UNDECIDED = "reproduced", "failed", "undecided here"
 OK, BAD, SKIPPED = "ok", "FAILED", "not checked here"
 
 
+_SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+_TEXT_FIELDS = "code point encoded fields"
+
+
+def _json_predicate(predicate):
+    # JSON escapes join a high and low surrogate. Only fields containing that pair need the probe codec.
+    fields = [k for k, v in predicate.items() if _SURROGATE_PAIR.search(json.dumps(v, ensure_ascii=False))]
+    if not fields:
+        return predicate
+    return {**predicate, **{k: verify_probes.pack(predicate[k]) for k in fields}, _TEXT_FIELDS: fields}
+
+
+def _read_predicate(predicate):
+    if not isinstance(predicate, dict) or _TEXT_FIELDS not in predicate:
+        return predicate
+    result = predicate.copy()
+    fields = result.pop(_TEXT_FIELDS)
+    if not isinstance(fields, list) or not all(isinstance(k, str) and k in result for k in fields):
+        raise ValueError("invalid code point encoded fields")
+    for name in fields:
+        result[name] = verify_probes.unpack(predicate[name])
+    return result
+
+
 def digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def spec_lines(program: str) -> list[str]:
@@ -90,6 +115,7 @@ def spec_lines(program: str) -> list[str]:
 
 def _artifacts(predicate: dict) -> list[tuple[str, str]]:
     """(subject name, text) for every artifact the predicate carries."""
+    predicate = _read_predicate(predicate)
     out = [("program.t", predicate.get("program") or "")]
     if (predicate.get("python") or {}).get("source"):
         out.append(("function.py", predicate["python"]["source"]))
@@ -141,7 +167,7 @@ def make(*, kind: str, function: str, shown: dict, question: str | None = None, 
     }
     return {"_type": STATEMENT,
             "subject": [{"name": name, "digest": {"sha256": digest(text)}} for name, text in _artifacts(predicate)],
-            "predicateType": PREDICATE, "predicate": predicate}
+            "predicateType": PREDICATE, "predicate": _json_predicate(predicate)}
 
 
 def from_answer(r: dict, **kw) -> dict | None:
@@ -170,19 +196,24 @@ def from_verify(r: dict, function: dict, **kw) -> dict | None:
     # The Python returned to the caller and the caller's original Python have separate comparisons.
     made = make(kind="verify", function=r["fn"], tests=r.get("tests") or (), shown=s, reference_python=function["code"],
                 measured=s.get("behind the specification"), **kw)
-    made["predicate"]["proved"]["subject"] = "program.t"
-    made["predicate"]["reference python probes"] = s["probes"]
-    made["predicate"]["specification calls"] = s["specification calls"]
-    if made["predicate"]["python"]:
-        made["predicate"]["python"]["probes"] = s["python"]["probes"]
-    made["predicate"]["reference python compared inputs"] = s["same as yours on"]
-    name, text = _artifacts(made["predicate"])[-1]
+    predicate = _read_predicate(made["predicate"])
+    predicate["proved"]["subject"] = "program.t"
+    predicate["reference python probes"] = s["probes"]
+    predicate["specification calls"] = s["specification calls"]
+    if predicate["python"]:
+        predicate["python"]["probes"] = s["python"]["probes"]
+    predicate["reference python compared inputs"] = s["same as yours on"]
+    name, text = _artifacts(predicate)[-1]
     made["subject"].append({"name": name, "digest": {"sha256": digest(text)}})
+    made["predicate"] = _json_predicate(predicate)
     return made
 
 
 def write(path: Path, certificate: dict) -> None:
-    path.write_text(json.dumps(certificate, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    if certificate.get("predicateType") == PREDICATE:
+        predicate = _read_predicate(certificate["predicate"])
+        certificate = dict(certificate, predicate=_json_predicate(predicate))
+    path.write_text(json.dumps(certificate, indent=1) + "\n", encoding="utf-8")
 
 
 def _well_formed(program: str) -> tuple[dict | None, str]:
@@ -265,7 +296,11 @@ def check(certificate: dict, prover=None, jobs: int = 2, spec: dict | None = Non
         import obs_certificate
         return obs_certificate.check_record(certificate)                  # typed/absent cell: explicit UNDECIDED record
 
-    predicate = certificate.get("predicate") if isinstance(certificate, dict) else None
+    try:
+        predicate = _read_predicate(certificate.get("predicate")) if isinstance(certificate, dict) else None
+    except (ValueError, TypeError, OverflowError) as why:
+        step("certificate", BAD, str(why))
+        return out
     if (not isinstance(predicate, dict) or certificate.get("_type") != STATEMENT or certificate.get("predicateType") != PREDICATE
             or predicate.get("version") != VERSION or not isinstance(predicate.get("program"), str)):
         step("certificate", BAD, f"not a dawnr certificate of version {VERSION}")

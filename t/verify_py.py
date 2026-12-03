@@ -173,10 +173,16 @@ def _pool(kind: str, inside: bool = False) -> list:
         made = [at(0, 1), [], at(0), at(2, 0, 1), at(1, 1), at(3, 4, 0, 2)]
         if head == "tuple":
             made = [tuple(v) for v in _pool(f"list[{inner[0]}]")] if f"list[{inner[0]}]" in _DRAWS else [tuple(v) for v in made]
-    out = []
-    for v in made:
-        if not any(repr(v) == repr(w) for w in out):
-            out.append(v)
+    return _distinct(made)
+
+
+def _distinct(values):
+    seen, out = set(), []
+    for value in values:
+        key = verify_probes.value_key(value)
+        if key not in seen:
+            seen.add(key)
+            out.append(value)
     return out
 
 
@@ -313,12 +319,7 @@ def drawn_inputs(kinds: list[str], want: int = EXAMPLES, seed: int = 0) -> list[
     rng = random.Random(seed)
     tried = [tuple(pool[i % len(pool)] for pool in pools) for i in range(max(len(pool) for pool in pools))]
     tried += [tuple(rng.choice(pool) for pool in pools) for _ in range(4 * want)]
-    out, seen = [], set()
-    for args in tried:
-        if repr(args) not in seen:
-            seen.add(repr(args))
-            out.append(args)
-    return out
+    return _distinct(tried)
 
 
 def drawn_tests(function: dict, want: int = EXAMPLES, seed: int = 0) -> list[str]:

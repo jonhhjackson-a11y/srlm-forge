@@ -131,9 +131,14 @@ comparison argument that ran, including inside a collection or in a refusal
 check. The report counts distinct mined integers, probed integers and skipped
 integers by reason, including the draw budget. If mining fails, it gives the
 reason and runs the ordinary comparison. A verify certificate saves the ordered
-inputs and answers as typed JSON. Replay checks those inputs against the proved
-program and the recorded Python. If the Python gives a different answer on a
-later run, replay fails and names the input. Older verify certificates without
+inputs and answers as typed JSON. Set elements and map entries can appear in
+any order when counting distinct supplemental inputs. The archive keeps the
+order used in the assertion. On replay each explicit Python example keeps its
+own result type, and the `t` program must pass the corresponding `t` test.
+For a generated input, replay checks the recorded result and any array writes.
+Python strings that contain surrogates can be stored as lists of code points.
+If the Python gives a different answer on a later run, replay fails and names
+the input. Older verify certificates without
 a record of their inputs report the Python comparison as unchecked.
 
 Seeding is a best effort to catch honest boundary mistakes. If the module rebinds

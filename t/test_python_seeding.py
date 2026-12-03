@@ -389,3 +389,34 @@ def test_a_seed_with_an_unprintable_result_is_counted_without_losing_ordinary_ch
     assert report["agrees"], report
     assert report["seeding"]["skipped inputs"]["integer digit limit"] == 3
     assert report["inputs"] == verify_probes.check(task, "def twice(n): return n + n", "twice", n=200)["inputs"]
+
+
+@pytest.mark.skipif(not py_sandbox.available(), reason="needs Python sandbox")
+def test_reordered_set_leaves_one_slot_for_a_distinct_input():
+    task = surface.parse("t 1\ntask pick(s: set) returns (r: int)\n"
+                         "  requires s == {-1,-2} or s == {-1,40961}\n  ensures r == 0\n{\n r := 0;\n}\n")
+    code = "def pick(s): return int(s == {-1,40961})"
+    r = verify_probes.check(task, code, "pick", n=1)
+    assert not r["agrees"], r
+    assert "40961" in r["first"] and r["inputs"] == 2 and counts(r)["added"] == 1
+
+
+@pytest.mark.parametrize("kind", ["set[int]", "dict[int, int]"])
+def test_drawn_examples_count_reordered_collections_once(monkeypatch, kind):
+    monkeypatch.setitem(verify_py._DRAWS, "int", [-1, -2, -2, -1])
+    pool = verify_py._pool(kind)
+    assert len(pool) == len({frozenset(v) for v in pool}), pool
+    first = {-1: 0, -2: 0} if kind.startswith("dict") else set([-1, -2])
+    second = {-2: 0, -1: 0} if kind.startswith("dict") else set([-2, -1])
+    monkeypatch.setitem(verify_py._DRAWS, kind, [first, second])
+    assert len(verify_py.drawn_inputs([kind])) == 1
+
+
+def test_drawn_examples_keep_the_first_nested_argument_and_its_python_types(monkeypatch):
+    left = ({"b": [{-1, -2}], "a": [(True,)]},)
+    right = ({"a": [(True,)], "b": [set([-2, -1])]},)
+    integer = ({"a": [(1,)], "b": [set([-2, -1])]},)
+    monkeypatch.setitem(verify_py._DRAWS, "int", [left, right, integer, list(left)])
+    draws = verify_py.drawn_inputs(["int"])
+    assert len(draws) == 3 and draws[0][0] is left
+    assert list(draws[0][0][0]) == ["b", "a"] and draws[1][0] is integer and type(draws[2][0]) is list

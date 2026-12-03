@@ -438,7 +438,7 @@ def test_ordered_probe_record_matches_the_calls_sent_to_the_sandbox(monkeypatch)
         ("map<int, int>", "r := 0;", "", "def pick(x):\n marker = 40961\n return 0", "{}"),
         ("int", "r := x;", "  requires x >= 0\n", "def pick(x):\n if x < 0: raise ValueError()\n return x", "4"),
         ("array", "x[0] := 7;\n r := x[0];", "  requires len(x) > 0\n  modifies x\n",
-         "def pick(x):\n if not x: raise ValueError()\n x[0] = 7\n return 7", "[0]"),
+         "def pick(x):\n if not x: raise ValueError()\n x[0] = 7\n return 7", None),
     ]
     real = py_sandbox.run_tests
     calls = []
@@ -462,7 +462,7 @@ def test_ordered_probe_record_matches_the_calls_sent_to_the_sandbox(monkeypatch)
     for ty, body, clauses, code, example in programs:
         task = certificate.surface.parse(f"t 1\ntask pick(x: {ty}) returns (r: int)\n{clauses}  ensures true\n{{\n {body}\n}}\n")
         want = 4 if ty == "int" else 7 if ty == "array" else 0
-        tests = [f"assert pick({example}) == {want}"]
+        tests = [f"assert pick({example}) == {want}"] if example is not None else []
         r = verify_probes.check(task, code, "pick", tests, n=15, outside=4)
         assert r["agrees"], r
         archive = json.loads(json.dumps(r["probes"]))
@@ -484,3 +484,101 @@ def test_boolean_examples_record_exact_answers_for_both_assertion_forms():
         ([40961], True), ([-40961], False)]
     wrong = "def pick(x): return 1 if x == 40961 else x > 0"
     assert not verify_probes.check(task, wrong, "pick", tests, seed=False)["agrees"]
+
+
+def test_probe_values_round_trip_through_a_certificate_file(tmp_path):
+    import verify_probes
+    values = [None, True, 42, -(1 << 16000), -0.0, 0.125, "é", "\U00010000", "\ud800", "\udfff",
+              "\ud800\udc00", b"\xff".decode("utf-8", "surrogateescape"), "\\ud800", "nul\0line\n",
+              [1, ("x",)], ({-1, -2},), frozenset({3, 4}), {("\ud800",): [{False: "\ud800\udc00"}]}]
+    archive = [verify_probes.pack(v) for v in values]
+    path = tmp_path / "probes.json"
+    certificate.write(path, {"probes": archive, "note": "\udfff"})
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    assert loaded["note"] == "\udfff"
+    assert len(loaded["probes"]) == len(values)
+    for value, row in zip(values, loaded["probes"]):
+        assert certificate.to_python._t_same(verify_probes.unpack(row), value)
+    assert [verify_probes.unpack(row) for row in json.loads(json.dumps(archive))] == values
+
+
+def test_probe_json_distinguishes_a_surrogate_pair_from_one_unicode_character():
+    import verify_probes
+    value = {"\ud800\udc00": "two code points", "\U00010000": "one code point"}
+    received = verify_probes.unpack(json.loads(json.dumps(verify_probes.pack(value))))
+    assert received == value
+
+
+@sandbox
+def test_example_answer_in_the_archive_must_match_the_strict_assertion():
+    import verify_probes
+    task = certificate.surface.parse("t 1\ntask pick(x: seq) returns (r: seq)\n  ensures r == [0]\n{\n r := [0];\n}\n")
+    tests = ["assert pick([0]) == [0]", "assert pick((0,)) == (0,)"]
+    code = "def pick(x): return (0,) if isinstance(x, tuple) else [0]"
+    r = verify_probes.check(task, code, "pick", tests)
+    assert r["agrees"]
+    changed = "def pick(x): return [0]"
+    replay = verify_probes.replay(task, changed, "pick", tests, r["probes"])
+    assert not replay["agrees"] and replay["first"] == tests[1]
+    row = next(p for p in r["probes"] if p.get("example") == 1)
+    row["answer"] = [0]
+    with pytest.raises(ValueError, match="recorded example"):
+        verify_probes.replay(task, changed, "pick", tests, r["probes"])
+
+
+def test_seeded_assertion_replays_the_recorded_set_literal(monkeypatch):
+    import verify_probes
+    task = certificate.surface.parse("t 1\ntask pick(s: set) returns (r: int)\n  ensures r == 0\n{\n r := 0;\n}\n")
+    code = "def pick(s): return 0"
+    calls = []
+    def capture(source, assertions, **kw):
+        calls.append(assertions)
+        return {"status": "ran", "all_pass": True}
+    monkeypatch.setattr(py_sandbox, "run_tests", capture)
+    monkeypatch.setattr(verify_probes.python_seeds, "_comparison_inputs",
+                        lambda *a: iter([{"s": frozenset([-1, -2, 0, 1, 2])}]))
+    report = verify_probes.check(task, code, "pick", n=1)
+    assert report["agrees"] and report["seeding"]["added"] == 1
+    record = json.loads(json.dumps(report["probes"]))
+    assert verify_probes.replay(task, code, "pick", [], record)["agrees"]
+    assert calls[0] == calls[1]
+
+
+@sandbox
+def test_an_explicit_example_requires_a_passing_t_test_at_issue_and_replay():
+    import verify_probes
+    text = "t 1\ntask pick(x: int) returns (r: int)\n  ensures true\n{\n r := 7;\n}\n"
+    right = certificate.surface.parse(text)
+    wrong = certificate.surface.parse(text.replace(":= 7", ":= 6"))
+    code, tests = "def pick(x): return 7", ["assert pick(3) == 7"]
+    issued = verify_probes.check(right, code, "pick", tests, n=0, seed=False)
+    assert issued["agrees"]
+    assert not verify_probes.check(wrong, code, "pick", tests, n=0, seed=False)["agrees"]
+    with pytest.raises(ValueError, match="pick"):
+        verify_probes.replay(wrong, code, "pick", tests, issued["probes"])
+
+
+@pytest.mark.parametrize("value", ["\ud800", "\ud800\udc00"], ids=["surrogate", "two-code-points"])
+def test_certificate_text_digest_round_trips_non_utf8_source(tmp_path, value):
+    expected = [ord(c) for c in value]
+    program = f't 1\ntask pick(n: int) returns (r: seq)\n  ensures r == {expected}\n{{\n r := "{value}";\n}}\n'
+    c = certificate.make(kind="prove", function="pick", shown={"program": program}, versions={})
+    path = tmp_path / "certificate.json"
+    certificate.write(path, c)
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    assert loaded == c
+    assert loaded["subject"][0]["digest"]["sha256"] == certificate.digest(program)
+    report = certificate.check(loaded, prover=prover(lambda t: ALL))
+    assert results(report)["digests"] == certificate.OK and report["verdict"] == certificate.REPRODUCED
+
+
+@sandbox
+@pytest.mark.parametrize("line", ["assert box.pick(3) == True", "assert box.pick(3)"])
+def test_explicit_examples_keep_the_callee_written_in_the_assertion(line):
+    import verify_probes
+    task = certificate.surface.parse("t 1\ntask pick(n: int) returns (r: bool)\n  ensures r\n{\n r := true;\n}\n")
+    source = "def pick(n): return True\nclass Box:\n def pick(self, n): return True\nbox = Box()"
+    report = verify_probes.check(task, source, "pick", [line], n=1, seed=False)
+    assert report["agrees"], report
+    changed = source.replace("pick(self, n): return True", "pick(self, n): return 1")
+    assert not verify_probes.replay(task, changed, "pick", [line], report["probes"])["agrees"]
