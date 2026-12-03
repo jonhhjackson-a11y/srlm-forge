@@ -516,43 +516,6 @@ def load_spec_results() -> dict:
     return results
 
 
-# Statuses that mean check_task produced NO verdict because the problem's
-# reference solution could not be exercised, as opposed to a verdict against the
-# specification. Only these may fall back to the problem's own stated examples.
-#
-# PRIOR ART, and it splits. "Correct Tests Are Not Enough: Measuring and Training
-# Oracle Conversion in Specification-Based Test Generation"
-# (arXiv:2609.05879) builds the same distinction and states it directly:
-# "Reference timeouts or disagreements invalidate that input's oracle, not treated
-# as negative evidence." That is exactly the half of this rule that says a
-# reference which cannot run is a missing verdict, not a failing one.
-#
-# It takes the OPPOSITE choice on the other half. Where the oracle is invalid it
-# sets the detection set to the empty set -- it drops the case -- and it removes
-# stated examples and sample I/O from its prompts on purpose rather than falling
-# back to them. Under that design the 14 string answers stay out.
-#
-# Admitting them on a weaker, labelled tier is a deliberate divergence, and the
-# reason is the objective. That paper is measuring how well a model generates
-# tests, where dropping an uncheckable case costs only sample size. Here the
-# supervised pool is 75 examples and is the binding constraint on every locallm
-# round, so 14 answers that passed their tests and read verified / refuted in all
-# seven kernels are worth admitting with their provenance recorded. The tier is
-# visible in the evidence, not hidden: a reader can separate the two populations
-# by asking which rows have status "agrees".
-#
-# That paper also names this project's own scoreboard column. Its
-# Oracle-Conversion Efficiency, OCE = sum|E_q| / sum|P_q| over potential and
-# effective detection sets, is the published form of "converts", and it measures a
-# conversion gap of 11.83 points, 24.06% input kill against 12.23% full kill.
-# "arity differs from the problem" and "interpreter refused" are deliberately NOT
-# here: the first means the answer is shaped for a different problem and the
-# second that the specification could not be evaluated, and neither is a missing
-# verdict. Measured 2026-09-20: 0 rows in either status hold at their examples
-# anyway, so nothing is lost by excluding them and a real signal is kept.
-NO_REFERENCE_VERDICT = frozenset({"no valid draws", "reference result has no t value"})
-
-
 def positive_rejection(sample: dict, results: dict, pool_name: str | None = None) -> str | None:
     """First failed gate, or None for a current, explicitly checked positive."""
     if not sample["wellformed"]:
@@ -568,73 +531,13 @@ def positive_rejection(sample: dict, results: dict, pool_name: str | None = None
     result = results.get(f"{sample['tag']}/{sample['name']}")
     if not isinstance(result, dict):
         return "spec-unchecked"
-    status = result.get("status")
-    # Two evidence paths, and the order here is the whole design.
-    #
-    # The strong one is check_task: the problem's reference solution supplying the
-    # result on up to --n random arguments. The weak one is check_points: the
-    # specification evaluated at the input/output pairs the problem itself states.
-    # The weak path exists because the strong one cannot run at all for a whole
-    # class of problems -- every string problem, since t has no string type, so no
-    # drawn argument shape fits the reference and the status reads
-    # "no valid draws". 14 answers that pass their tests and read
-    # verified / refuted in all seven kernels were being dropped for want of
-    # evidence rather than for being wrong (t/FINDINGS-examples-evidence-2026-09-20.md).
-    #
-    # The weak path may only supply a MISSING verdict. It may never overturn a
-    # negative one, and the measurement is unambiguous about why: of the 12
-    # specifications known to disagree with their reference solution that carry
-    # these columns, 6 hold at every example their problem states. Three stated
-    # examples do not catch what 100 draws catch. phi4-mini-v3/mbpp_20__is_woodall
-    # is false at n=63 and holds at all three; locallm-r9-seed42/mbpp_541__check_abundant
-    # is false at n=2 and holds at all three. A rule that let the examples answer
-    # for the draws would have readmitted every one of them.
-    examples_hold = (type(result.get("points_held")) is int and result["points_held"] > 0
-                     and result.get("points_failed") == 0
-                     and result.get("over_constrained") is not True)
-    if status == "agrees":
-        if type(result.get("draws")) is not int or result["draws"] <= 0:
-            return "spec-no-valid-draws"
-    elif status in NO_REFERENCE_VERDICT and examples_hold:
-        pass                               # admitted on the problem's own examples
-    else:
-        return "spec-not-agrees"
     if type(result.get("task_id")) is not int or result["task_id"] != sample["task_id"]:
         return "spec-problem-mismatch"
     if pool_name is not None and result.get("pool") != pool_name:
         return "spec-pool-mismatch"
     if result.get("task_sha256") != spec_check.task_sha256(sample["task"]):
         return "spec-hash-missing-or-stale"
-    # The specification must also hold at the problem's OWN stated examples, not
-    # only at the random arguments check_task draws. spec_check.check_points
-    # computes this and, until now, nothing gated on it: the column existed only
-    # in the scorecard. A specification false at an input the problem itself
-    # supplies is wrong however many random draws agreed, and the stated examples
-    # are the cases a problem author chose as discriminating, so the draws are the
-    # weaker instrument on exactly the inputs that matter most.
-    #
-    # Measured before it was added (2026-09-20): of the 42 result rows carrying
-    # these columns, 7 contradict a stated example and all 7 are already rejected
-    # for disagreeing or for a reference that would not run, and 0 agree on random
-    # draws while contradicting an example. So this rejects nothing today. It is a
-    # guard that removes the dependence on a draw happening to land in the wrong
-    # region, and it is the mechanism VeriAct's PostCorr and Coins' Pass_all both
-    # gate on. It cannot silently shrink the pool without saying so, because a
-    # rejection here is counted and named like every other.
-    #
-    # NOTE, and it is the reason this is worded as it is: a MISSING points_failed
-    # is not a pass. check_points landed on 2026-09-20, so 470 of 512 existing
-    # rows predate it and carry no such column. Those rows are unchecked on this
-    # dimension, not clean on it, and re-running spec_check is what supplies the
-    # evidence. Treating absence as a pass is the exact mistake this file's own
-    # history records twice (see CORRECTIONS.md); it is tolerated here only
-    # because every other gate above still applies, and a positive_rejection of
-    # None has never meant "every check that exists was run".
-    if type(result.get("points_failed")) is int and result["points_failed"] > 0:
-        return "spec-contradicts-example"
-    if result.get("over_constrained") is True:
-        return "spec-refuses-every-example"
-    return None
+    return spec_check.admission(result)
 
 
 def positives_of(samples: list[dict], min_kernels: int = ALL_KERNELS,
@@ -722,6 +625,7 @@ def negatives_for_positive(pos: dict, samples: list[dict], results: dict | None 
         checked = results.get(f"{s['tag']}/{s.get('name')}", {})
         if (s["wellformed"] and s["text"] != pos["text"]
                 and isinstance(checked, dict) and checked.get("status") == "disagrees"
+                and checked.get("reference_tests") == "pass"
                 and type(checked.get("task_id")) is int and checked["task_id"] == s["task_id"]
                 and (pool_name is None or checked.get("pool") == pool_name)
                 and checked.get("task_sha256") == spec_check.task_sha256(s["task"])):

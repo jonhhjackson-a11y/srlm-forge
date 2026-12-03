@@ -7,6 +7,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "recipes"))
+from test_reward_evidence import checked
 import cohere_run_report as report
 
 
@@ -21,7 +22,7 @@ def teacher(tmp_path):
     artifact = root / "teacher-pass-0"
     directory = artifact / "out/r61"
     row = {"task_id": 1, "tasks": [{"name": "spec"}], "sources": ["sample"], "scores": [{}],
-           "reference": [{"status": "agrees", "draws": 1000, "completeness": 0.95, "cross_completeness": 0.95}]}
+           "reference": [{**checked(), "draws": 1000, "completeness": 0.95, "cross_completeness": 0.95}]}
     write(directory / "pass-0-ledger.jsonl", [{"usd": 0.1}, {"usd": 0.2}], lines=True)
     write(directory / "pass-0-kept.jsonl", [row], lines=True)
     write(directory / "pass-0-strict-kept.jsonl", [row], lines=True)

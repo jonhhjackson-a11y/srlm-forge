@@ -43,19 +43,22 @@ import surface                                                  # noqa: E402
 
 
 def reference_witness(r: dict) -> list[str]:
-    """One plain sentence from a strict reference record, in the words of spec_check's own report lines."""
+    """Report a counterexample or a measured wrong-output acceptance rate. An empty list omits the trace."""
     status = r.get("status")
-    if status == "disagrees":
+    if status == "disagrees" and "args" in r and "reference_said" in r:
         return [f"on the input {r.get('args')!r} the problem's solution answers {r.get('reference_said')!r}, "
                 f"and an ensures clause is false of that answer"[:240]]
+    if status != "agrees":
+        return []
     w = r.get("weak_witness") or r.get("cross_witness")
-    if isinstance(w, dict) and "also_accepts" in w:
+    if isinstance(w, dict) and {"args", "reference_said", "also_accepts"} <= w.keys():
         return [f"on the input {w.get('args')!r} the problem's solution answers {w.get('reference_said')!r}, "
                 f"and the specification also accepts the wrong result {w.get('also_accepts')!r}"[:240]]
-    c = r.get("completeness")
-    if isinstance(c, (int, float)):
-        return [f"the specification accepts {round(100 * (1 - c))}% of wrong results drawn near the right one"]
-    return [f"the specification does not pin the answer down ({status})"]
+    for field, source in (("completeness", "near the right one"), ("cross_completeness", "from other inputs")):
+        rejection = r.get(field)
+        if isinstance(rejection, (int, float)) and 0 <= rejection < 1:
+            return [f"the specification accepts {100 * (1 - rejection):.3g}% of wrong results drawn {source}"]
+    return []
 
 
 def fenced(task: dict, fn: str) -> str:
@@ -101,7 +104,6 @@ def build(scored: list[dict], kept: list[dict], dropped: list[dict], pool: dict,
             if failed in seen:
                 counts["duplicate"] += 1
                 continue
-            seen.add(failed)
             if kind == "tests":
                 witnesses = spec_quality.witnesses(spec_first_rows.specification_of(task), entry)
             else:
@@ -109,6 +111,7 @@ def build(scored: list[dict], kept: list[dict], dropped: list[dict], pool: dict,
             if not witnesses:
                 counts["no witness"] += 1
                 continue
+            seen.add(failed)
             rows.append({"task_id": tid, "tag": "repair-trace", "name": None, "kernels_verified": 0, "undecided": [],
                          "source": f"spec-repair-{kind}", "prompt": spec_first.repair_question(entry, code, failed, witnesses),
                          "chosen": answer})

@@ -6,6 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import pytest
+import typed_values
 import spec_check                                               # noqa: E402
 import surface                                                  # noqa: E402
 
@@ -166,4 +168,5 @@ def test_a_character_drawn_for_a_string_parameter_is_a_one_character_string():
     out = spec_check.check_task(task, entry, 50, random.Random(1))
     assert out["status"] == "agrees" and out["draws"] == 50, out
     assert spec_check.bound_inputs(task["params"], [97], [0]) == {"s": (97,)}
-    assert spec_check.bound_inputs(task["params"], [97], []) == {"s": 97}       # not a string position: as before
+    with pytest.raises(typed_values.Unreadable):
+        spec_check.bound_inputs(task["params"], [97], [])

@@ -31,8 +31,7 @@ specification and a synthetic goal has no English. So for every distinct program
      every point must pass;
   3. its specification must agree with the candidate's reference solution on --n
      random draws shaped like EACH of the candidate's stated examples in turn
-     (spec_check.check_task, status "agrees" with draws > 0 for every shape) and hold
-     at the stated examples themselves (spec_check.check_points);
+     under the shared reference, domain, example and mutant checks (spec_check.admission);
   4. the program itself is EXECUTED on --n draws per stated example shape and its
      output must equal the reference's on every draw inside its own precondition
      (spec_experiment.run_point with the reference's output as the expected value).
@@ -103,9 +102,11 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import fuzz_lower                                               # noqa: E402
+import interp
 import harness                                                  # noqa: E402
 import loop_filter                                              # noqa: E402
 import spec_check                                               # noqa: E402
+import typed_values
 import spec_experiment as se                                    # noqa: E402
 import surface                                                  # noqa: E402
 
@@ -218,19 +219,28 @@ def lazy_points(entry: dict) -> list[str]:
     points = entry.get("points") or []
     if not points:
         return []
+    def declared(kind, character=False):
+        if character:
+            return "seq"
+        return typed_values.type_of_kind(kind) if typed_values.is_typed(kind) else kind
+
+    bound = []
+    for point in se.mark_characters(dict(entry, points=[dict(p) for p in points]))["points"]:
+        task = {"params": [{"name": str(i), "type": declared(kind, i in point.get("char_args", ()))}
+                           for i, (kind, _) in enumerate(point["args"])],
+                "returns": [{"type": declared(point["expected"][0], point.get("char_expected"))}]}
+        env, refusal = se.bind_point(task, point)
+        if refusal:
+            return []
+        bound.append((task, list(env.values()), se.expected_value(task, point)))
     hits = []
     for label, lazy in spec_check.lazy_functions():
-        for point in points:
+        for task, args, expected in bound:
             try:
-                args = [spec_check.to_t(v) for _k, v in point["args"]]
-                guess = lazy(args)
-                if guess is None:
-                    break
-                got = spec_check.to_t(guess) if not isinstance(guess, tuple) else guess
-                expected = spec_check.to_t(point["expected"][1])
-                if got != expected or isinstance(got, bool) != (point["expected"][0] == "bool"):
-                    break
-            except (TypeError, KeyError, IndexError, ValueError):
+                got = se.result_value(task, lazy(args), runtime=True)
+            except (TypeError, typed_values.Unreadable):
+                break
+            if not typed_values.same_value(got, expected):
                 break
         else:
             hits.append(label)
@@ -372,28 +382,21 @@ def qualify(task: dict, entry: dict, tid: int, n: int, seed: int) -> dict:
     # table is wrong. The instrument is unchanged, only the shapes it is handed.
     points = entry.get("points") or []
     total, weak = 0, False
+    admission_refusal = None
     for shape in range(len(points)):
         rotated = {**entry, "points": points[shape:] + points[:shape]}
         rnd = random.Random(f"{seed}:{sha}:{tid}:{shape}")
-        result = spec_check.check_task(renamed, rotated, n, rnd)
+        result = spec_check.comparison(renamed, rotated, n, rnd)
         status = result.get("status")
         if status != "agrees":
             out["status"] = f"spec-{status}"
             out["shape"] = shape
             return out
-        if type(result.get("draws")) is not int or result["draws"] <= 0:
-            out["status"] = "spec-no-valid-draws"
-            out["shape"] = shape
-            return out
-        total += result["draws"]
+        refusal = spec_check.admission(result)
+        if refusal and admission_refusal is None:
+            admission_refusal = {"status": refusal, "shape": shape}
+        total += result.get("draws", 0)
         weak = weak or bool(result.get("weak"))
-    examples = spec_check.check_points(renamed, entry)
-    if type(examples.get("points_failed")) is int and examples["points_failed"] > 0:
-        out["status"] = "spec-contradicts-example"
-        return out
-    if examples.get("over_constrained") is True:
-        out["status"] = "spec-refuses-every-example"
-        return out
     # The specification agreeing with the reference is not the program agreeing with it: the
     # program is now run on draws of the same shapes and its output compared with the reference's
     # (https://arxiv.org/html/2402.04858, hindsight relabeling by realized output). Review of
@@ -402,6 +405,8 @@ def qualify(task: dict, entry: dict, tid: int, n: int, seed: int) -> dict:
     if executed["status"] != "exec-ok":
         out.update(executed)
         return out
+    if admission_refusal:
+        return dict(out, **admission_refusal)
     executed.pop("status")
     out.update(status=QUALIFIES, draws=total, shapes=len(points), task=renamed, task_sha256=sha, weak=weak,
                **executed)
@@ -431,48 +436,51 @@ def execute_against_reference(renamed: dict, entry: dict, tid: int, n: int, seed
     to it, so a second stream is drawn from the same key with ":exec" appended, with
     the same shapes (each stated example in turn). A draw the precondition excludes,
     or the reference raises on, counts for neither side, as in check_task; a draw the
-    reference cannot answer in a t value, or does not finish, refuses the pair the way
-    check_task does. Any verdict other than pass or requires-excluded (fail, crash,
+    reference cannot answer in a t value is skipped and counted. A timeout refuses the pair. Any verdict other than pass or requires-excluded (fail, crash,
     undefined, budget) is a disagreement and refuses the pair with a witness.
     """
     fn = spec_check.reference(entry["rec"], entry["fn"])
     if fn is None:
         return {"status": "exec-no reference"}
     points = entry.get("points") or []
+    positions = spec_check.string_positions(entry)
+    nested = spec_check.nested_string_positions(entry)
     tally: Counter = Counter()
     for shape, point in enumerate(points):
         kinds = [k for k, _v in point["args"]]
         examples = [v for _k, v in point["args"]]
         rkind = point["expected"][0]
+        typed = [i for i, k in enumerate(kinds) if typed_values.is_typed(k)]
         rnd = random.Random(f"{seed}:{sha}:{tid}:{shape}:exec")
         for _ in range(n):
-            args = [spec_check.draw(k, rnd, ex) for k, ex in zip(kinds, examples)]
-            if any(a is None for a in args):
+            args = [spec_check.draw(k, rnd, ex, strings=i in nested) for i, (k, ex) in enumerate(zip(kinds, examples))]
+            if any((a is None and i not in typed) or a is typed_values.NO_VALUE for i, a in enumerate(args)):
                 return {"status": f"exec-cannot draw {kinds}", "shape": shape}
             try:
                 with spec_check.deadline(5):                    # portable since 2026-09-30 (SIGALRM is Unix-only)
-                    out = fn(*copy.deepcopy(args))              # a mutating reference keeps its hands off the draw
+                    out = fn(*spec_check.python_arguments(copy.deepcopy(args), positions, nested, typed))
             except spec_check.Timeout:
                 return {"status": "exec-reference did not finish", "shape": shape}
             except Exception:                                   # noqa: BLE001 -- the reference refused the input
                 tally["reference-raised"] += 1
                 continue
-            try:
-                expected = spec_check.to_t(out)
-            except TypeError:
-                return {"status": "exec-reference result has no t value", "shape": shape}
-            got = se.run_point(renamed, {"args": list(zip(kinds, args)), "expected": (rkind, expected)})
+            drawn = dict(point, args=list(zip(kinds, args)), expected=(rkind, out), char_expected=False)
+            got = se.evaluate_point(renamed, drawn)
             verdict = got["verdict"]
+            if verdict == "type":
+                tally[got["reason"]] += 1
+                continue
             if verdict == "pass":
                 tally["pass"] += 1
             elif verdict == "requires-excluded":
                 tally["requires-excluded"] += 1
             else:
                 return {"status": f"exec-{verdict}", "shape": shape,
-                        "witness": {"args": args, "reference_said": out, "program_said": got.get("got"),
+                        "witness": {"args": args, "reference_said": out, "program_said": interp._j(got.get("got")),
                                     "why": got.get("why")}}
     counts = {"executed": tally["pass"], "executed_excluded": tally["requires-excluded"],
               "executed_reference_raised": tally["reference-raised"], "executed_total": n * len(points)}
+    counts.update({k: v for k, v in tally.items() if k.endswith("has no t value")})
     if counts["executed"] <= 0:
         return {"status": "exec-no valid draws", **counts}
     counts["executed_fraction"] = round(counts["executed"] / counts["executed_total"], 3)

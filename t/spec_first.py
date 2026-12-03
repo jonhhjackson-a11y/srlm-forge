@@ -463,20 +463,10 @@ def accept(reply: str, spec: dict, entry: dict) -> tuple[str | None, str]:
     return surface.print_task(task), "taken"
 
 
-MIN_REFERENCE_DRAWS = 10
-MIN_REFERENCE_COMPLETENESS = 0.6
-
-
 def reference_keeps(r: dict) -> bool:
-    """The reference check as a keep rule on the training side: the specification agrees with the
-    problem's solution on at least ten drawn inputs, and of the mutated outputs judged on those
-    inputs it rejects at least 60% (SAFE's floor for a usable specification, arXiv:2410.15756
-    3.2). A specification that is true of the right answer and of most wrong ones is not a
-    training example for specification writing."""
-    if r.get("status") != "agrees" or r.get("draws", 0) < MIN_REFERENCE_DRAWS:
-        return False
+    """Keep a training specification when the independent comparison admits it."""
     import spec_check
-    return spec_check.pins_down(r, MIN_REFERENCE_COMPLETENESS)
+    return spec_check.admission(r) is None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -615,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
             keep = []
             for k in per[tid]:
                 try:
-                    r = spec_check.check_task(k["task"], P[tid], 100, rnd)
+                    r = spec_check.comparison(k["task"], P[tid], 100, rnd)
                 except Exception:                               # noqa: BLE001
                     r = {"status": "check raised"}
                 if reference_keeps(r):

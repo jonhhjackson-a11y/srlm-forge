@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -49,12 +50,26 @@ class Tiers(unittest.TestCase):
     def test_tests_then_proved_only_with_clean_dafny(self):
         s = self.sig(ADD_ONE)
         self.assertEqual(s["tests"], "pass")
+        self.assertEqual(s["spec"]["status"], "agrees")
+        self.assertGreater(s["spec"]["draws"], 0)
+        self.assertFalse(s["spec"]["weak"])
         self.assertTrue(rl_reward.needs_proof(s))
         self.assertEqual(rl_reward.tier(s), "tests")
         self.assertEqual(rl_reward.tier(s, "refuted / refuted"), "tests")
         self.assertEqual(rl_reward.tier(s, "verified / decorative"), "tests")
         self.assertEqual(rl_reward.tier(s, "verified / refuted"), "proved")
         self.assertEqual(rl_reward.reward(s, "verified / refuted"), 1.0)
+
+    def test_clean_proof_without_a_reference_comparison_is_weak(self):
+        missing = self.sig(ADD_ONE, dict(ENTRY, rec={}))
+        with patch("spec_check.draw", return_value=None):
+            undrawn = self.sig(ADD_ONE)
+        for status, sig in (("no reference", missing), ("cannot draw ['int']", undrawn)):
+            with self.subTest(status=status):
+                self.assertEqual(sig["spec"]["status"], status)
+                self.assertEqual(sig["tests"], "pass")
+                self.assertTrue(rl_reward.needs_proof(sig))
+                self.assertEqual(rl_reward.tier(sig, rl_reward.CLEAN), "proved-weak")
 
     def test_a_spec_the_reference_contradicts_never_reaches_proved(self):
         # right program, wrong specification: the tests pass, the proof would fail
@@ -111,7 +126,7 @@ class Tiers(unittest.TestCase):
     def test_a_proof_of_a_weak_spec_scores_below_a_full_one(self):
         s = self.sig(ADD_ONE)
         self.assertFalse(s["spec"].get("weak"))
-        weak = dict(s, spec=dict(s["spec"], weak=True))
+        weak = dict(s, spec=dict(s["spec"], completeness=0.59))
         self.assertEqual(rl_reward.tier(weak, "verified / refuted"), "proved-weak")
         self.assertLess(rl_reward.reward(weak, "verified / refuted"), rl_reward.reward(s, "verified / refuted"))
         self.assertGreater(rl_reward.reward(weak, "verified / refuted"), rl_reward.TIERS["tests"])
@@ -165,6 +180,15 @@ class CacheAndBatch(unittest.TestCase):
                                          prove_fn=fake_prove)
             self.assertEqual([o["reward"] for o in again], [1.0, 1.0, 0.0])
             self.assertEqual(len(calls), 1)                   # all from the cache on disk
+
+    def test_cache_discards_version_four_signals(self):
+        key = rl_reward.answer_key(1, ADD_ONE)
+        row = {"key": key, "version": 4, "proof": rl_reward.CLEAN,
+               "signals": {"stage": "task", "tests": "pass", "spec": {"status": "no reference", "weak": False}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.jsonl"
+            path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            self.assertIsNone(rl_reward.RewardCache(path).get(key))
 
     def test_key_ignores_text_outside_the_block(self):
         self.assertEqual(rl_reward.answer_key(1, ADD_ONE), rl_reward.answer_key(1, ADD_ONE + "\n\ntrailing"))

@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import ast
 import json
+import math
+from fractions import Fraction
 import random
 import sys
 from pathlib import Path
@@ -401,10 +403,26 @@ def _fits_kind(v, field_type) -> bool:
 def read_at(v, ty, dts: dict | None = None):
     """The test value `v` as the interpreter's value of the declared type `ty` (`dts`: the task's datatypes by name);
     Unreadable when the type cannot hold it as it is."""
-    dts = dts or {}
+    try:
+        return _read_at(v, ty, dts or {})
+    except (RecursionError, ValueError, TypeError, OverflowError) as why:
+        raise Unreadable(f"value has no reading at the declared type ({type(why).__name__})") from None
+
+
+def _read_at(v, ty, dts):
     if v is NO_VALUE:
         raise Unreadable("the function answered no literal")
+    if ty == "seq-of-seq":
+        ty = {"seq": "seq"}
+    if ty == "real" and isinstance(v, (int, Fraction)) and not isinstance(v, bool):
+        return Fraction(v)
+    if ty == "float" and isinstance(v, float) and math.isfinite(v):
+        return v
+    if ty == "array":
+        ty = "seq"
     if ty == "int":
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
         if isinstance(v, int) and not isinstance(v, bool):
             return v
         if isinstance(v, str) and len(v) == 1:
@@ -437,17 +455,22 @@ def read_at(v, ty, dts: dict | None = None):
             return out
         raise Unreadable(f"{type(v).__name__} where a set is declared")
     if k == "pair":
+        if isinstance(v, interp.Pair):
+            v = (v.a, v.b)
         if isinstance(v, (list, tuple)) and len(v) == 2:
             return interp.Pair(read_at(v[0], inner[0], dts), read_at(v[1], inner[1], dts))
         raise Unreadable(f"{type(v).__name__} where a pair is declared")
     if k == "tuple":
+        if isinstance(v, interp.Tup):
+            v = v.items
         if isinstance(v, (list, tuple)) and len(v) == len(inner):
             return interp.Tup(tuple(read_at(x, t, dts) for x, t in zip(v, inner)))
         raise Unreadable(f"{type(v).__name__} where a tuple of {len(inner)} is declared")
     if k == "map":
-        if isinstance(v, dict):
-            pairs = [(read_at(a, inner[0], dts), read_at(b, inner[1], dts)) for a, b in v.items()]
-            if len({repr(interp._tv(a)) for a, _b in pairs}) != len(pairs):
+        if isinstance(v, (dict, interp.MapV)):
+            items = v.items if isinstance(v, interp.MapV) else v.items()
+            pairs = [(read_at(a, inner[0], dts), read_at(b, inner[1], dts)) for a, b in items]
+            if len({interp._tv(a) for a, _b in pairs}) != len(pairs):
                 raise Unreadable("two keys of the dict are one key once read")
             return interp.MapV.of(pairs)
         raise Unreadable(f"{type(v).__name__} where a map is declared")
@@ -458,6 +481,12 @@ def read_at(v, ty, dts: dict | None = None):
 
 def _read_ctor(v, name: str, dts: dict):
     ctors = _ctors(dts, name)
+    if isinstance(v, interp.Ctor):
+        for ctor in ctors:
+            fields = ctor.get("fields", [])
+            if (v.dtype, v.ctor, len(v.args)) == (name, ctor["name"], len(fields)):
+                return interp.Ctor(name, v.ctor, tuple(runtime_value(x, f["type"], dts) for x, f in zip(v.args, fields)))
+        raise Unreadable(f"constructor does not fit {name}")
     bare = [c for c in ctors if not c.get("fields")]
     one = [c for c in ctors if len(c.get("fields") or []) == 1]
     if v is None:
@@ -473,7 +502,9 @@ def _read_ctor(v, name: str, dts: dict):
         return interp.Ctor(name, one[0]["name"], (read_at(v, _field_type(one[0]), dts),))
     # one of several kinds: the constructor whose field is this value's kind; a str and a list are both a seq, so
     # where two constructors take a seq the names the question suggested (Str, Seq) decide, and nothing else does
-    fit = [c for c in one if _fits_kind(v, _field_type(c))]
+    fit = [c for c in one if fits(v, _field_type(c), dts)]
+    preferred = [c for c in fit if _fits_kind(v, _field_type(c))]
+    fit = preferred or fit
     if len(fit) > 1 and isinstance(v, (str, list, tuple)):
         hint = "Str" if isinstance(v, str) else "Seq"
         fit = [c for c in fit if c["name"] == hint] or fit
@@ -484,6 +515,18 @@ def _read_ctor(v, name: str, dts: dict):
 
 def datatypes_of(task: dict) -> dict:
     return {d["name"]: d for d in task.get("datatypes", []) or []}
+
+
+def runtime_value(value, ty, dts=None):
+    """Require the interpreter's own representation at every level of the declared type."""
+    result = read_at(value, ty, dts)
+    if not same_value(interp.as_declared(value, ty), result):
+        raise Unreadable(f"interpreter result does not fit {ty!r}")
+    return result
+
+
+def same_value(left, right):
+    return interp._tv(left) == interp._tv(right)
 
 
 def fits(v, ty, dts: dict | None = None) -> bool:
@@ -729,8 +772,8 @@ def mutations(value, datatypes: dict | None = None, limit: int = 12, ty=None) ->
         out += [(m,) + value[1:] for m in near(value[0])[:3]]
     seen, unique = set(), []
     for m in out:
-        k = repr(interp._tv(m))
-        if m != value and k != repr(interp._tv(value)) and k not in seen:
+        k = interp._tv(m)
+        if m != value and k != interp._tv(value) and k not in seen:
             seen.add(k)
             unique.append(m)
     return unique[:limit]
@@ -750,10 +793,8 @@ def compound(x) -> bool:
 
 def fits_value(x, ty) -> bool:
     """Whether an interpreter value is of the plain type `ty` (int, bool, seq), for a constructor's field."""
-    if ty == "int":
-        return isinstance(x, int) and not isinstance(x, bool)
-    if ty == "bool":
-        return isinstance(x, bool)
-    if ty == "seq":
-        return isinstance(x, tuple) and all(isinstance(y, int) and not isinstance(y, bool) for y in x)
-    return False
+    try:
+        runtime_value(x, ty)
+    except Unreadable:
+        return False
+    return True

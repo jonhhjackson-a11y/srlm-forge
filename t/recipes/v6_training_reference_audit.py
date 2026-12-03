@@ -171,18 +171,14 @@ def worker(directory, key):
         result = {'status': 'problem not in pool', 'confirmed_reference': False}
     else:
         seed = '1:' + spec_check.task_sha256(task)
-        verdict = spec_check.check_task(task, entry, 1000, random.Random(seed))
+        verdict = spec_check.comparison(task, entry, 1000, random.Random(seed))
         if verdict.get('status') == 'agrees':
             try:
                 verdict['larger'] = spec_check.larger_inputs(task, entry, seed)
             except Exception as error:
                 verdict['larger'] = {'status': 'not measured (' + type(error).__name__ + ')'}
-        verdict.update(spec_check.check_points(task, entry))
         body_examples = [se.run_point(task, point) for point in entry.get('points', [])]
-        confirmed = (verdict.get('status') == 'agrees' and verdict.get('points_held', 0) > 0
-            and not verdict.get('points_failed', 0) and not verdict.get('points_excluded', 0)
-            and confirmed_specification(verdict)
-            and not spec_check.larger_reason(verdict.get('larger'), .6, verdict))
+        confirmed = confirmed_specification(verdict)
         result = {'status': verdict['status'], 'verdict': verdict, 'body_examples': body_examples,
                   'body_examples_all_pass': bool(body_examples) and all(r['verdict'] == 'pass' for r in body_examples),
                   'confirmed_reference': confirmed}

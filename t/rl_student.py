@@ -9,8 +9,8 @@ Registered in t/PREDICT-2026-10-01-rl-on-the-student.md; the design is t/RL-DESI
 and 9). The update is GRPO (DeepSeekMath, arXiv:2402.03300, 4.1.2) with Dr. GRPO's mean-only advantage and
 constant normaliser (arXiv:2503.20783), run by TRL's GRPOTrainer (`loss_type="dr_grpo"`, `scale_rewards="none"`,
 huggingface.co/docs/trl/grpo_trainer), a LoRA adapter on the merged student, the frozen student as the KL
-reference (TRL disables the adapter for it). The reward is t/rl_reward.py version 3, the answer extracted as
-every student answer is (header promotion), Dafny on the lab for the answers that can reach the top tiers.
+reference (TRL disables the adapter for it). t/rl_reward.py scores each answer with header promotion
+and asks Dafny on the lab for answers that can reach either proof tier.
 
 `band` picks the problems: n training problems drawn by a fixed seed from rl_reward.rl_prompt_ids, minus the
 ones whose function shares a name with a held-out specification-given question and the ones in the

@@ -8,9 +8,11 @@ rejected as "spec-not-agrees". This pins the contract in both directions.
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+from test_reward_evidence import checked
 import loop_dataset
 import spec_check
 import spec_gate
@@ -34,13 +36,27 @@ def _clean_seven_sample(task):
     }
 
 
+class AgreementCount(unittest.TestCase):
+    def test_only_solutions_compared_on_draws_count_as_agreeing(self):
+        results = [
+            {"passes": True, "agreement": {"status": "agrees", "draws": 50}},
+            {"passes": False, "why": "the Python does not load"},
+            {"passes": False, "agreement": {"status": "no valid draws", "draws": 0}},
+            {"passes": False, "agreement": {"status": "agrees", "draws": 1}},
+        ]
+        with patch.object(spec_gate, "judge", side_effect=results):
+            out = spec_gate.judge_all(TASK, {}, "first", ["second", "third", "fourth"])
+        self.assertTrue(out["passes"])
+        self.assertEqual(out["solutions_agreeing"], 1)
+
+
 class PromoteForLoopDatasetTest(unittest.TestCase):
     def _agreeing_judge_record(self, task):
         # the shape judge() produces for an answer that agrees on random draws
         return {
             "passes": True,
             "why": "agrees",
-            "agreement": {"status": "agrees", "draws": 100, "completeness": 1.0},
+            "agreement": checked(draws=100),
             "task_sha256": spec_check.task_sha256(task),
         }
 
@@ -67,7 +83,7 @@ class PromoteForLoopDatasetTest(unittest.TestCase):
         results = {"tag0/name0": rec}
         self.assertEqual(
             loop_dataset.positive_rejection(_clean_seven_sample(TASK), results, "v5"),
-            "spec-not-agrees",
+            "spec-problem-mismatch",
             "the nested-only record is exactly the bug this fix closes",
         )
 

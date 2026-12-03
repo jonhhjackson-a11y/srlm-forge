@@ -1132,8 +1132,9 @@ def check(task: dict, src: str, fn: str, tests: list[str] | None = None, n: int 
             return
         try:
             args = [_t_value_to_py(env[p], k) for (p, _t), k in zip(names, ins)]
-            want = _t_value_to_py(got, out)
-        except (ValueError, TypeError, OverflowError):
+            checked = typed_values.runtime_value(got, task["returns"][0]["type"], typed_values.datatypes_of(task))
+            want = _t_value_to_py(checked, out)
+        except (ValueError, TypeError, OverflowError, typed_values.Unreadable):
             return                                            # not a value a Python caller could pass (a bad code point)
         mods = interp.heap_mods(task)
         if mods:

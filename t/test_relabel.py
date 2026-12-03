@@ -310,23 +310,19 @@ class RelabelTests(unittest.TestCase):
         pool = fixture_pool(with_twin=False)
         pool[TRAIN_DBL]["rec"]["code"] = "def dbl(a):\n    raise ValueError(a)\n"
         out = relabel.qualify(task(PROGRAMS["mbpp_2002__bar"][1]), pool[TRAIN_DBL], TRAIN_DBL, 20, 1)
-        self.assertEqual(out["status"], "spec-no valid draws")         # check_task refuses first
+        self.assertEqual(out["status"], "spec-reference does not reproduce its tests")         # check_task refuses first
         pool[TRAIN_DBL]["rec"]["code"] = "def dbl(a):\n    return a * 2\n"
-        with patch.object(spec_check, "check_task", return_value={"status": "agrees", "draws": 5}):
+        with patch.object(spec_check, "comparison", return_value={"status": "agrees", "draws": 5}):
             pool[TRAIN_DBL]["rec"]["code"] = "def dbl(a):\n    raise ValueError(a)\n"
             out = relabel.qualify(task(PROGRAMS["mbpp_2002__bar"][1]), pool[TRAIN_DBL], TRAIN_DBL, 20, 1)
         self.assertEqual(out["status"], "exec-no valid draws")
         self.assertEqual(out["executed_reference_raised"], 60)
 
-    def test_a_narrow_precondition_is_recorded_not_refused(self):
+    def test_a_narrow_precondition_refuses_the_relabel(self):
         pool = fixture_pool(with_twin=False)
         pool[TRAIN_TENS] = tens_entry()
         out = relabel.qualify(task(NARROW[1]), pool[TRAIN_TENS], TRAIN_TENS, 50, 1)
-        self.assertEqual(out["status"], "qualifies")
-        self.assertEqual(out["executed"] + out["executed_excluded"], out["executed_total"])
-        self.assertEqual(out["executed_total"], 150)
-        self.assertLess(out["executed_fraction"], 0.25)
-        self.assertGreater(out["executed"], 0)
+        self.assertIn(out["status"], ("spec-insufficient-domain", "spec-agrees-on-too-few-draws"))
 
     def test_a_candidate_the_oracles_cannot_decide_blocks_admission_elsewhere(self):
         """foo (a + 2) qualifies for inc; the twin's reference raises on every draw, so the twin's pair is
@@ -339,7 +335,7 @@ class RelabelTests(unittest.TestCase):
         out = self.outcomes(pool)
         foo = out["mbpp_2001__foo"]
         self.assertEqual(foo["kind"], "undecided")
-        self.assertEqual(foo["tally"], {"qualifies": 1, "spec-no valid draws": 1, "tests-fail": 1})
+        self.assertEqual(foo["tally"], {"qualifies": 1, "spec-reference does not reproduce its tests": 1, "tests-fail": 1})
         self.assertEqual([r["task_id"] for r in foo["undecided"]], [TRAIN_INC_TWIN])
         self.assertEqual(out["mbpp_2002__bar"]["kind"], "admitted")
         self.assertEqual(out["mbpp_2002__bar"]["undecided"], [])
@@ -392,10 +388,10 @@ class MainTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "pool"):
                     relabel.main(argv)
         self.assertEqual([(r["task_id"], r["task"]) for r in rows],
-                         [(TRAIN_DBL, "mbpp_1002__dbl"), (TRAIN_ADD, "mbpp_1003__add"), (TRAIN_TENS, "mbpp_1009__tens")])
+                         [(TRAIN_DBL, "mbpp_1002__dbl"), (TRAIN_ADD, "mbpp_1003__add")])
         self.assertTrue(all(r["relabel"]["executed"] > 0 for r in rows))
         self.assertEqual([d["problem_ids"] for d in dups], [[TRAIN_INC, TRAIN_INC_TWIN]])
-        self.assertIn("| **programs admitted (exactly one target)** | **3** |", text)
+        self.assertIn("| **programs admitted (exactly one target)** | **2** |", text)
         self.assertIn("| programs with two or more targets (duplicate pairs, not admitted) | 1 |", text)
         self.assertIn("| programs with one target and a candidate the oracles could not decide (not admitted) | 0 |", text)
         self.assertIn("| wrong-but-proven rows | 7 |", text)
@@ -405,12 +401,12 @@ class MainTests(unittest.TestCase):
         self.assertIn("38/400", text)
         self.assertIn("| candidates refused: their own points cannot reject a lazy program | 0 |", text)
         self.assertIn("## What was learned", text)
-        # the source ids 2002, 2006 and 2012 are in neither half of the split: said so, not called train
-        self.assertIn("| not in the split (neither a train nor an eval id) | 3 |", text)
+        # The source IDs belong to neither half of the split.
+        self.assertIn("| not in the split (neither a train nor an eval id) | 2 |", text)
         self.assertNotIn("| train |", text)
-        # the narrow row is listed with its counts, and admitted
+        # The admitted table excludes the narrow row.
         self.assertIn("### Admitted rows whose draws mostly fell outside the program's precondition", text)
-        self.assertIn(f"| {TRAIN_TENS} | `mbpp_1009__tens` | arm |", text)
+        self.assertNotIn(f"| {TRAIN_TENS} | `mbpp_1009__tens` | arm |", text)
         self.assertIn("filter_too_much", text)
         # one positive per problem on the samples path, every distinct program here: said in the report
         self.assertIn("one positive per (task_id, source, task)", text)

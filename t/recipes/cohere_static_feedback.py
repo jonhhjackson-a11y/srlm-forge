@@ -186,7 +186,7 @@ def score(selection, expected, cache, out):
             detail["visible_gate"] = counts
             if kept:
                 try:
-                    reference = spec_check.check_task(kept[0]["task"], pool[item["task_id"]], 100,
+                    reference = spec_check.comparison(kept[0]["task"], pool[item["task_id"]], 100,
                                                       random.Random(100000 + item["case_index"]))
                 except Exception as error:
                     reference = {"status": "check raised: " + type(error).__name__}

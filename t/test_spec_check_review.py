@@ -63,6 +63,8 @@ def test_larger_reason_detects_complete_domain_exclusion():
     ordinary = {'status': 'agrees', 'draws': 20}
     larger = {'status': 'no valid draws', 'draws': 0,
               'outside_requires': 200, 'requires_caps_size': True}
+    assert sc.larger_reason(larger, ordinary=ordinary) is None
+    larger["unjudged_draws"] = 0
     assert sc.larger_reason(larger, ordinary=ordinary) == (
         'the requires closes off inputs larger than the examples')
 

@@ -10,6 +10,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from test_reward_evidence import checked
 import score_gate  # noqa: E402
 import spec_check  # noqa: E402
 import spec_experiment as se  # noqa: E402
@@ -45,11 +46,11 @@ class Shown(unittest.TestCase):
             lines.append(f"| {name} | " + " | ".join(row) + " |")
             tests[str(tid)] = {"name": name, "overall": overall}
             sha = spec_check.task_sha256(task)
-            v = {"status": status, "draws": 100, "task_sha256": sha}
+            v = checked(status=status, draws=100, task_sha256=sha)
             if share is not None:
                 v["completeness"] = share
             self.verdicts[f"set/{name}"] = v
-            self.gate[f"set/{name}"] = {"passes": passes, "task_sha256": sha}
+            self.gate[f"set/{name}"] = {"passes": passes, "agreement": checked(), "task_sha256": sha}
         (d / "kernels.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         (d / "tests.json").write_text(json.dumps(tests), encoding="utf-8")
         self.ids = set(plan)
