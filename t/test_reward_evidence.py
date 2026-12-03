@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import py_sandbox
 import rl_reward
 import rl_spec_pool
 import rl_teacher_expert_iter as teacher
@@ -61,6 +62,7 @@ class Evidence(unittest.TestCase):
             self.assertEqual(prove.call_count, 0)
             self.assertEqual(result[0]["tier"], "proved")
 
+    @unittest.skipUnless(py_sandbox.available(), "the gate runs the oracle in the Python sandbox")
     def test_extra_larger_counterexample(self):
         sig = rl_reward.local_signals(1, ADD_ONE, ENTRY)
         primary = ENTRY["rec"]["code"]
@@ -110,6 +112,7 @@ class Evidence(unittest.TestCase):
         self.assertTrue(spec_gate.passes(checked(draws=10, outside_requires=10, completeness=0.6)))
         self.assertFalse(spec_gate.passes(checked(draws=10, outside_requires=11)))
 
+    @unittest.skipUnless(py_sandbox.available(), "the gate runs the oracle in the Python sandbox")
     def test_partial_example_coverage(self):
         reply = ADD_ONE.replace("  ensures", "  requires x != 5\n  ensures")
         task = rl_reward.local_signals(1, reply, ENTRY)["task"]

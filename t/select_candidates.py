@@ -62,6 +62,7 @@ the sample count grows; here it only decides between equal-size groups.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import random
@@ -75,6 +76,7 @@ sys.path.insert(0, str(HERE))
 import example_holdout                                          # noqa: E402
 import fuzz_lower                                               # noqa: E402
 import loop_filter                                              # noqa: E402
+import typed_values
 import spec_check                                               # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import surface                                                  # noqa: E402
@@ -96,7 +98,7 @@ def refuse(message: str):
 def shown_pairs(ids: list[int], pool_version: str) -> dict[int, dict]:
     """Only the examples the prompt printed, for each id: {tid: {task_id, fn, shown_indices, points}}.
 
-    The pool is a local variable here and nothing of it leaves but JSON copies of
+    The pool is a local variable here and nothing of it leaves but copies of
     the shown points. An id missing from the pool is a refusal, not a skip: inside
     a git worktree pools v5 and v6 silently shrink to v4 when their untracked data
     is absent, and a skipped id would then vanish from the selected tag unnoticed.
@@ -110,7 +112,7 @@ def shown_pairs(ids: list[int], pool_version: str) -> dict[int, dict]:
         idx = example_holdout.shown_indices(entry, 2)
         if not idx:
             refuse(f"problem {tid}: the prompt shows no example, so there is nothing to select on")
-        points = json.loads(json.dumps([entry["points"][i] for i in idx]))
+        points = copy.deepcopy([entry["points"][i] for i in idx])
         out[tid] = {"task_id": tid, "fn": entry["fn"], "shown_indices": idx, "points": points}
     return out
 
@@ -181,7 +183,7 @@ def behaviour(task: dict, inputs: list[dict]):
     for point in inputs:
         result = se.run_point(task, point)
         if result["verdict"] in ("pass", "fail"):
-            signature.append(("=", json.dumps(result["got"], sort_keys=True)))
+            signature.append(("=", typed_values.dumps(result["got"], sort_keys=True)))
             any_output = True
         else:
             signature.append(("!", result["verdict"]))

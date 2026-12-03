@@ -18,7 +18,6 @@ Nothing else in a verdict changes, and the file given is not written to.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -28,6 +27,7 @@ sys.path.insert(0, str(HERE))
 
 import harness                                                  # noqa: E402
 import spec_check                                               # noqa: E402
+import typed_values
 import spec_experiment as se                                    # noqa: E402
 
 _POOL: dict = {}
@@ -82,10 +82,10 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.out.resolve() == a.verdicts.resolve():
         raise SystemExit("larger_inputs: --out must be another file; the verdicts given are not written to")
-    data = json.loads(a.verdicts.read_text(encoding="utf-8"))
+    data = typed_values.loads(a.verdicts.read_text(encoding="utf-8"))
     data["results"], counts = add(data.get("results", {}), a.tags or None, a.pool, a.jobs)
     data["larger_inputs"] = {"added": "2026-10-05", "draws": spec_check.LARGER_DRAWS, **counts}
-    a.out.write_text(json.dumps(data, indent=1, default=str) + "\n", encoding="utf-8")
+    a.out.write_text(typed_values.dumps(data, indent=1) + "\n", encoding="utf-8")
     print(f"{counts['measured']} of {counts['agreeing verdicts']} agreeing verdicts measured on larger inputs; "
           f"{counts['do not stand on larger inputs']} do not stand there; {counts['not measured']} could not be measured -> {a.out}")
     return 0

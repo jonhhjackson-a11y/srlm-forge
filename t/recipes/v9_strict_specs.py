@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 
 import spec_check                                               # noqa: E402
+import typed_values
 import spec_experiment as se                                    # noqa: E402
 from spec_contract import checked_contract
 
@@ -73,7 +74,7 @@ def main(argv=None) -> int:
     _POOL = se.pool(a.pool)
     rows = []
     for path in a.kept:
-        rows += [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows += [typed_values.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     jobs = []
     for n, row in enumerate(rows):
         tid = int(row["task_id"])
@@ -110,9 +111,9 @@ def main(argv=None) -> int:
                               "sources": [k[1] for k in keep], "scores": [k[2] for k in keep],
                               "reference": [k[3] for k in keep]})
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text("".join(json.dumps(r) + "\n" for r in kept_rows), encoding="utf-8")
+    a.out.write_text("".join(typed_values.dumps(r) + "\n" for r in kept_rows), encoding="utf-8")
     if a.dropped:
-        a.dropped.write_text("".join(json.dumps(r) + "\n" for r in dropped_rows), encoding="utf-8")
+        a.dropped.write_text("".join(typed_values.dumps(r) + "\n" for r in dropped_rows), encoding="utf-8")
     report = {"inputs": [str(p) for p in a.kept], "pool": a.pool, "draws": a.draws, "floor": a.floor,
               "problems_in": len(rows), "candidates_in": before, "candidates_kept": after,
               "problems_kept": len(kept_rows), "status": dict(status),

@@ -55,6 +55,7 @@ prompts have a separate scoring version.
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
 import json
 import os
 import random
@@ -80,7 +81,7 @@ CLEAN = "verified / refuted"
 SPEC_DRAWS = 50
 DRAWN_TESTS = 50
 # Regrade cached signals when the measurements or the reward rules change.
-REWARD_VERSION = 6
+REWARD_VERSION = 7
 SPLIT = HERE / "out" / "loop" / "split-v5.json"
 
 
@@ -180,9 +181,7 @@ def local_signals(task_id: int, reply: str, entry: dict, spec_seed: int = 1, pro
     if out["tests"] == "pass":
         out["drawn"] = drawn_tests(task, entry, DRAWN_TESTS, random.Random(spec_seed))
         spec = spec_check.comparison(task, entry, SPEC_DRAWS, random.Random(spec_seed))
-        # Witnesses can hold typed Python literals. Keep the measurements in the JSON reward cache.
-        witnesses = {"args", "reference_said", "weak_witness", "cross_witness", "domain_witness", "contradicts_example"}
-        out["spec"] = {k: v for k, v in spec.items() if k not in witnesses}
+        out["spec"] = spec
         out["spec"]["weak"] = not spec_check.pins_down(spec)
         out["spec_points"] = {k: spec[k] for k in ("points_held", "points_failed", "points_excluded",
                                                    "over_constrained", "contradicts_example") if k in spec}
@@ -214,20 +213,25 @@ def drawn_tests(task: dict, entry: dict, n: int, rnd: random.Random) -> dict:
     wrong value or a crash counts against it.
     """
     import copy
+    points = entry.get("points", [])
+    if points and len({p["expected"][0] for p in points}) > 1:
+        try:
+            for point in se.mark_characters(dict(entry, points=[dict(p) for p in points]))["points"]:
+                se.expected_value(task, point)
+        except typed_values.Unreadable:
+            return {"status": "the problem's tests disagree about their output's kind"}
     fn, tested = spec_check.tested_reference(task, entry)
     if tested != "pass":
         return {"status": tested}
-    points = entry["points"]
     kinds = [k for k, _v in points[0]["args"]]
     examples = [v for _k, v in points[0]["args"]]
     ekind = points[0]["expected"][0]
-    if any(p["expected"][0] != ekind for p in points):
-        return {"status": "the problem's tests disagree about their output's kind"}
     positions = spec_check.string_positions(entry)
     nested = spec_check.nested_string_positions(entry)
     typed = [i for i, kind in enumerate(kinds) if typed_values.is_typed(kind)]
 
     passed = failed = other = 0
+    skipped = Counter()
     witness = None
     for _ in range(n):
         args = [spec_check.draw(k, rnd, ex, strings=i in nested) for i, (k, ex) in enumerate(zip(kinds, examples))]
@@ -236,25 +240,29 @@ def drawn_tests(task: dict, entry: dict, n: int, rnd: random.Random) -> dict:
         try:
             with spec_check.deadline(2):
                 value = fn(*spec_check.python_arguments(copy.deepcopy(args), positions, nested, typed))
-            want = value if typed_values.is_typed(ekind) else spec_check.to_t(value, ekind)
-            if not typed_values.is_typed(ekind):
-                if (ekind == "bool") != isinstance(want, bool) or not spec_check.fits_type(want, ekind):
-                    continue
         except Exception:
+            skipped["reference did not answer"] += 1
             continue
-        point = dict(points[0], args=list(zip(kinds, args)), expected=(ekind, want))
-        verdict = se.run_point(task, point)["verdict"]
+        point = dict(points[0], args=list(zip(kinds, args)), expected=(ekind, value), char_expected=False)
+        checked = se.run_point(task, point)
+        verdict = checked["verdict"]
+        if verdict == "type":
+            skipped[checked["reason"]] += 1
+            continue
         if verdict == "pass":
             passed += 1
         elif verdict in ("fail", "crash"):
             failed += 1
             if witness is None:
-                witness = {"args": args, "expected": want, "verdict": verdict}
+                witness = {"args": args, "expected": value, "verdict": verdict}
         else:
             other += 1
-    out = {"status": "fail" if failed else "pass", "passed": passed, "failed": failed, "other": other}
+    status = "fail" if failed else "pass" if passed else "no valid draws"
+    out = {"status": status, "passed": passed, "failed": failed, "other": other}
+    if skipped:
+        out["skipped"] = dict(skipped)
     if witness is not None:
-        out["witness"] = json.loads(json.dumps(witness, default=list))
+        out["witness"] = witness
     return out
 
 
@@ -329,7 +337,7 @@ class RewardCache:
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    row = json.loads(line)
+                    row = typed_values.loads(line)
                     if row.get("proof_input") and row.get("proof"):
                         self.proofs[row["proof_input"]] = row["proof"]
                     version = row.get("version", 1)
@@ -370,7 +378,7 @@ class RewardCache:
         self.rows[key] = row
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
+            f.write(typed_values.dumps(row) + "\n")
 
 
 # ----------------------------------------------------------------- prover --

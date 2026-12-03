@@ -105,6 +105,7 @@ import fuzz_lower                                               # noqa: E402
 import harness                                                  # noqa: E402
 import loop_filter                                              # noqa: E402
 import spec_check                                               # noqa: E402
+import typed_values
 import spec_experiment as se                                    # noqa: E402
 import surface                                                  # noqa: E402
 
@@ -217,19 +218,28 @@ def lazy_points(entry: dict) -> list[str]:
     points = entry.get("points") or []
     if not points:
         return []
+    def declared(kind, character=False):
+        if character:
+            return "seq"
+        return typed_values.type_of_kind(kind) if typed_values.is_typed(kind) else kind
+
+    bound = []
+    for point in se.mark_characters(dict(entry, points=[dict(p) for p in points]))["points"]:
+        task = {"params": [{"name": str(i), "type": declared(kind, i in point.get("char_args", ()))}
+                           for i, (kind, _) in enumerate(point["args"])],
+                "returns": [{"type": declared(point["expected"][0], point.get("char_expected"))}]}
+        env, refusal = se.bind_point(task, point)
+        if refusal:
+            return []
+        bound.append((task, list(env.values()), se.expected_value(task, point)))
     hits = []
     for label, lazy in spec_check.lazy_functions():
-        for point in points:
+        for task, args, expected in bound:
             try:
-                args = [spec_check.to_t(v) for _k, v in point["args"]]
-                guess = lazy(args)
-                if guess is None:
-                    break
-                got = spec_check.to_t(guess) if not isinstance(guess, tuple) else guess
-                expected = spec_check.to_t(point["expected"][1])
-                if got != expected or isinstance(got, bool) != (point["expected"][0] == "bool"):
-                    break
-            except (TypeError, KeyError, IndexError, ValueError):
+                got = se.result_value(task, lazy(args), runtime=True)
+            except (TypeError, typed_values.Unreadable):
+                break
+            if not typed_values.same_value(got, expected):
                 break
         else:
             hits.append(label)
@@ -425,38 +435,40 @@ def execute_against_reference(renamed: dict, entry: dict, tid: int, n: int, seed
     to it, so a second stream is drawn from the same key with ":exec" appended, with
     the same shapes (each stated example in turn). A draw the precondition excludes,
     or the reference raises on, counts for neither side, as in check_task; a draw the
-    reference cannot answer in a t value, or does not finish, refuses the pair the way
-    check_task does. Any verdict other than pass or requires-excluded (fail, crash,
+    reference cannot answer in a t value is skipped and counted. A timeout refuses the pair. Any verdict other than pass or requires-excluded (fail, crash,
     undefined, budget) is a disagreement and refuses the pair with a witness.
     """
     fn = spec_check.reference(entry["rec"], entry["fn"])
     if fn is None:
         return {"status": "exec-no reference"}
     points = entry.get("points") or []
+    positions = spec_check.string_positions(entry)
+    nested = spec_check.nested_string_positions(entry)
     tally: Counter = Counter()
     for shape, point in enumerate(points):
         kinds = [k for k, _v in point["args"]]
         examples = [v for _k, v in point["args"]]
         rkind = point["expected"][0]
+        typed = [i for i, k in enumerate(kinds) if typed_values.is_typed(k)]
         rnd = random.Random(f"{seed}:{sha}:{tid}:{shape}:exec")
         for _ in range(n):
-            args = [spec_check.draw(k, rnd, ex) for k, ex in zip(kinds, examples)]
-            if any(a is None for a in args):
+            args = [spec_check.draw(k, rnd, ex, strings=i in nested) for i, (k, ex) in enumerate(zip(kinds, examples))]
+            if any((a is None and i not in typed) or a is typed_values.NO_VALUE for i, a in enumerate(args)):
                 return {"status": f"exec-cannot draw {kinds}", "shape": shape}
             try:
                 with spec_check.deadline(5):                    # portable since 2026-09-30 (SIGALRM is Unix-only)
-                    out = fn(*copy.deepcopy(args))              # a mutating reference keeps its hands off the draw
+                    out = fn(*spec_check.python_arguments(copy.deepcopy(args), positions, nested, typed))
             except spec_check.Timeout:
                 return {"status": "exec-reference did not finish", "shape": shape}
             except Exception:                                   # noqa: BLE001 -- the reference refused the input
                 tally["reference-raised"] += 1
                 continue
-            try:
-                expected = spec_check.to_t(out)
-            except TypeError:
-                return {"status": "exec-reference result has no t value", "shape": shape}
-            got = se.run_point(renamed, {"args": list(zip(kinds, args)), "expected": (rkind, expected)})
+            drawn = dict(point, args=list(zip(kinds, args)), expected=(rkind, out), char_expected=False)
+            got = se.run_point(renamed, drawn)
             verdict = got["verdict"]
+            if verdict == "type":
+                tally[got["reason"]] += 1
+                continue
             if verdict == "pass":
                 tally["pass"] += 1
             elif verdict == "requires-excluded":
@@ -467,6 +479,7 @@ def execute_against_reference(renamed: dict, entry: dict, tid: int, n: int, seed
                                     "why": got.get("why")}}
     counts = {"executed": tally["pass"], "executed_excluded": tally["requires-excluded"],
               "executed_reference_raised": tally["reference-raised"], "executed_total": n * len(points)}
+    counts.update({k: v for k, v in tally.items() if k.endswith("has no t value")})
     if counts["executed"] <= 0:
         return {"status": "exec-no valid draws", **counts}
     counts["executed_fraction"] = round(counts["executed"] / counts["executed_total"], 3)
@@ -1010,18 +1023,18 @@ def main(argv: list[str] | None = None) -> int:
     # Every row is checked once more the way the corpus builder will check it, on the whole row's text:
     # a relabel that names a held-out, listed or dev problem anywhere is a bug here, not a row to drop.
     for row in rows:
-        bad = loop_filter.validate_training_data(json.dumps(row, sort_keys=True), gates.held_out | gates.dev,
+        bad = loop_filter.validate_training_data(typed_values.dumps(row, sort_keys=True), gates.held_out | gates.dev,
                                                  names=[row["task"]], task_ids=[row["task_id"]])
         if not bad.ok or gates.forbids(row["task_id"]):
             raise SystemExit(f"a relabel row for {row['task_id']} names a gated problem: "
                              f"{loop_filter.held_out_detail(bad.held_out) if bad.held_out else loop_filter.same_task_detail(bad)}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
+    args.out.write_text("".join(typed_values.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
     dup_path = args.duplicates or args.out.with_name(args.out.name.replace("relabel-", "relabel-duplicates-", 1)
                                                      if args.out.name.startswith("relabel-")
                                                      else f"duplicates-{args.out.name}")
     dup_path.parent.mkdir(parents=True, exist_ok=True)
-    dup_path.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in dups), encoding="utf-8")
+    dup_path.write_text("".join(typed_values.dumps(r, sort_keys=True) + "\n" for r in dups), encoding="utf-8")
     write_report(args.report, args, args.split, pool_name, len(pool), tags, per_set, programs, distinct,
                  outcomes, index, gates, args.out, dup_path, lazy, pool, train_ids, excluded)
     kinds = Counter(o["kind"] for o in outcomes)

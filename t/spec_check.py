@@ -22,11 +22,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 import contextlib
 import datetime
 import hashlib
 import json
-import pprint
 import re
 import random
 import copy
@@ -142,7 +142,7 @@ def reference_input(entry: dict) -> str:
     """Identify the oracle, its call convention and every example used to check it."""
     rec = entry.get("rec", {})
     inputs = (entry["fn"], rec.get("code"), rec.get("test_list"), entry.get("points"))
-    return hashlib.sha256(pprint.pformat(inputs).encode()).hexdigest()
+    return hashlib.sha256(typed_values.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
 def keep_witnesses(old: dict, new: dict) -> dict:
@@ -461,33 +461,21 @@ def to_t(value, kind: str | None = None):
     one-character string is that character, as the notation's 'a' is sugar for 97; a list whose
     every element is a one-character string is a flat seq of code points (`split('python') ==
     ['p', 'y', ...]`), as the assertion parser reads that literal, unless the kind is seq-of-seq."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        # The problem's own assertions compare with Python equality, under which 3.0 == 3
-        # (EvalPlus compares outputs the same way: evalplus/eval/__init__.py, `out == exp`).
-        # MBPP 78's solution returns (n + 1) / 2. A float that is not a whole number has no t value.
-        if value != value or value in (float("inf"), float("-inf")) or value != int(value):
-            raise TypeError("unsupported reference result: a float that is not a whole number")
-        return int(value)
-    if isinstance(value, str):
-        if kind == "int" and len(value) == 1:
-            return ord(value)
-        return tuple(ord(c) for c in value)
-    if isinstance(value, (list, tuple)):
-        # `kind` is the pool's name for a nested value (`seq-of-seq`) when a point is read and the
-        # TASK's declared type (surface.py's {"seq": "seq"} for `seq<seq>`) when a reference result
-        # is read. Until 2026-10-01 only the first spelling counted as nested here, so a reference
-        # that returned ['i'] for a task returning `seq<seq>` was read as the flat string (105,)
-        # and the `ensures` then took len() of an integer ("interpreter refused").
-        nested = kind == "seq-of-seq" or kind == {"seq": "seq"}
-        if not nested and value and all(isinstance(x, str) and len(x) == 1 for x in value):
-            return tuple(ord(x) for x in value)
-        inner = "seq" if nested else None
-        return tuple(to_t(x, inner) for x in value)
-    raise TypeError(f"unsupported reference result: {type(value).__name__}")
+    if kind is None:
+        if isinstance(value, bool):
+            kind = "bool"
+        elif isinstance(value, str):
+            kind = "seq"
+        elif isinstance(value, (tuple, list)):
+            if any(isinstance(x, (tuple, list)) or isinstance(x, str) and len(x) != 1 for x in value):
+                return tuple(to_t(x) for x in value)
+            kind = "seq"
+        else:
+            kind = "int"
+    try:
+        return typed_values.read_at(value, kind)
+    except typed_values.Unreadable as why:
+        raise TypeError(str(why)) from None
 
 
 def string_positions(entry: dict) -> list[int]:
@@ -506,29 +494,12 @@ def string_positions(entry: dict) -> list[int]:
     return []
 
 
-def bound_inputs(params: list, args: list, positions: list[int], typed: list[int] | tuple = (),
-                 datatypes: dict | None = None) -> dict:
-    """The drawn arguments as interpreter values under the task's parameters. A character drawn
-    for a string position is a one-character string where the task declares a string: the
-    problem's first assertion passed a one-character literal, the kinds therefore say `int`, and
-    a task that (rightly) declares `seq` used to be handed an integer and the check ended with
-    "interpreter refused" (spec_experiment.mark_characters has the test-harness half).
-
-    `typed`: positions whose kind the reader typed (t/typed_values.py); the drawn value there is read at the
-    declared type, and raises TypeError when it does not read, as for any value with no t form."""
-    env = {}
-    for i, (p, a) in enumerate(zip(params, args)):
-        if i in typed:
-            try:
-                env[p["name"]] = typed_values.read_at(a, p.get("type"), datatypes)
-            except typed_values.Unreadable as why:
-                raise TypeError(str(why)) from None
-            continue
-        if i in positions and p.get("type") == "seq" and isinstance(a, int) and not isinstance(a, bool):
-            env[p["name"]] = (a,)
-        else:
-            env[p["name"]] = to_t(a)
-    return env
+def bound_inputs(params, args, positions, *, datatypes=None, kinds=None):
+    """Use the example binder for the drawn arguments as well."""
+    if kinds is None:
+        kinds = ["int" if isinstance(v, int) else None for v in args]
+    return {p["name"]: se.argument_value(kind, value, p["type"], datatypes, i in positions)
+            for i, (p, kind, value) in enumerate(zip(params, kinds, args))}
 
 
 def nested_string_positions(entry: dict) -> list[int]:
@@ -623,7 +594,7 @@ def mutations(value):
     for candidate in out:
         if candidate == value:
             continue                       # not a wrong answer; says nothing either way
-        key = repr(candidate)
+        key = interp._tv(candidate)
         if key not in seen:
             seen.add(key)
             unique.append(candidate)
@@ -637,7 +608,18 @@ def wrong_answers(value, datatypes: dict | None = None, ty=None) -> list:
     answers; without them no mutant would be judged and a specification that says nothing would pass. Every value
     `mutations` handles keeps its `mutations` result."""
     if ty is not None or typed_values.compound(value):
-        return typed_values.mutations(value, datatypes, ty=ty)
+        wrong = typed_values.mutations(value, datatypes, ty=ty)
+        if ty is None:
+            return wrong
+        valid = []
+        for candidate in wrong:
+            try:
+                typed_values.runtime_value(candidate, ty, datatypes)
+            except typed_values.Unreadable:
+                continue
+            if not typed_values.same_value(candidate, value):
+                valid.append(candidate)
+        return valid
     return mutations(value)
 
 
@@ -752,8 +734,7 @@ def exploit(task: dict, entry: dict) -> dict:
     """
     funs = interp.funs_of(task, task["body"])
     name = task["returns"][0]["name"]
-    points = [p for p in entry.get("points", [])
-              if len(p.get("args", [])) == len(task["params"])]
+    points = se.mark_characters(dict(entry, points=[dict(p) for p in entry.get("points", [])]))["points"]
     if not points:
         return {"exploited_by": None, "lazy_programs_tried": 0}
     tried = 0
@@ -762,15 +743,14 @@ def exploit(task: dict, entry: dict) -> dict:
         satisfied = disagreed = 0
         for point in points:
             try:
-                args = [to_t(v) for _k, v in point["args"]]
-                guess = lazy(args)
-                if guess is None:
+                env, refusal = se.bind_point(task, point)
+                if refusal:
                     satisfied = -1
-                    break                      # this lazy program does not type here
-                env = {p["name"]: a for p, a in zip(task["params"], args)}
-                env[name] = to_t(guess) if not isinstance(guess, tuple) else guess
-                expected = to_t(point["expected"][1])
-            except (TypeError, KeyError, IndexError, ValueError):
+                    break
+                guess = lazy(list(env.values()))
+                env[name] = se.result_value(task, guess, runtime=True)
+                expected = se.expected_value(task, point)
+            except (TypeError, KeyError, IndexError, ValueError, typed_values.Unreadable):
                 satisfied = -1
                 break
             st = interp.St()
@@ -787,7 +767,7 @@ def exploit(task: dict, entry: dict) -> dict:
                 satisfied = -1
                 break
             satisfied += 1
-            disagreed += int(env[name] != expected)
+            disagreed += int(not typed_values.same_value(env[name], expected))
         if satisfied > 0 and disagreed > 0:
             # It satisfied the specification everywhere the precondition allowed
             # and still answered the problem wrongly at least once.
@@ -796,40 +776,9 @@ def exploit(task: dict, entry: dict) -> dict:
     return {"exploited_by": None, "lazy_programs_tried": tried}
 
 
-def _seq_like(ty) -> bool:
-    return ty == "seq" or (isinstance(ty, dict) and set(ty) == {"seq"})
-
-
-def as_param(v, ty):
-    """A pool value read at a parameter's declared type: the extractor reads a one-character string as its code
-    point (`'x'` is 120), which for a seq parameter is the one-element sequence, not an int."""
-    if _seq_like(ty) and isinstance(v, int) and not isinstance(v, bool):
-        return (v,)
-    return v
-
-
 def fits_type(v, ty) -> bool:
-    """Whether an interpreter value has the shape the declared t type names (int, bool, real, seq, set, map,
-    pair, tuple); a shape this does not know passes. A reference answer of another shape is no t value for
-    the declared return, and must not be compared as one."""
-    from fractions import Fraction
-    if ty == "int":
-        return isinstance(v, int) and not isinstance(v, bool)
-    if ty == "bool":
-        return isinstance(v, bool)
-    if ty == "real":
-        return isinstance(v, (int, Fraction)) and not isinstance(v, bool)
-    if _seq_like(ty):
-        return isinstance(v, (list, tuple))
-    if ty == "set" or (isinstance(ty, dict) and set(ty) == {"set"}):
-        return isinstance(v, (set, frozenset))
-    if isinstance(ty, dict) and set(ty) == {"map"}:
-        return isinstance(v, dict)
-    if isinstance(ty, dict) and set(ty) == {"pair"}:
-        return isinstance(v, (list, tuple)) and len(v) == 2
-    if isinstance(ty, dict) and set(ty) == {"tuple"}:
-        return isinstance(v, (list, tuple)) and len(v) == len(ty["tuple"])
-    return True
+    """Whether the complete value reads at the declared type."""
+    return typed_values.fits(v, ty)
 
 
 def check_points(task: dict, entry: dict) -> dict:
@@ -855,21 +804,16 @@ def check_points(task: dict, entry: dict) -> dict:
     funs = interp.funs_of(task, task["body"])
     name = task["returns"][0]["name"]
     held = failed = excluded = 0
+    skipped = Counter()
     first = None
     examples = [dict(p) for p in entry.get("points", [])]
     se.mark_characters(dict(entry, points=examples))
     for point in examples:
-        if len(point.get("args", [])) != len(task["params"]):
-            # zip() would silently truncate here and check a task against a
-            # point it does not fit, which is a verdict about nothing.
-            continue                       # arity differs; check_task reports that separately
-        try:
-            env, refusal = se.bind_point(task, point)
-            if refusal is not None:
-                continue
-            env[name] = se._as_interp_value(*se.expected_value(task, point))
-        except (TypeError, KeyError, IndexError, ValueError, typed_values.Unreadable):
-            continue                       # a point this task cannot even be asked about
+        env, refusal = se.bind_point(task, point)
+        if refusal is not None:
+            skipped[refusal.get("reason", refusal["verdict"])] += 1
+            continue
+        env[name] = se.expected_value(task, point)
         if len(env) != len(task["params"]) + 1:
             continue                       # duplicate parameter names collapsed the env
         st = interp.St()
@@ -896,6 +840,8 @@ def check_points(task: dict, entry: dict) -> dict:
             if first is None:
                 first = {"args": [v for _k, v in point["args"]], "expected": point["expected"][1]}
     out = {"points_held": held, "points_failed": failed, "points_excluded": excluded}
+    if skipped:
+        out["points_skipped"] = dict(skipped)
     if excluded and not held and not failed:
         out["over_constrained"] = True     # it refused every example it was given
     if first is not None:
@@ -910,20 +856,15 @@ def reference_tests(fn, entry: dict, task: dict) -> str:
     if not entry.get("points"):
         return "no examples extracted"
     positions, nested = string_positions(entry), nested_string_positions(entry)
-    for point in entry["points"]:
+    for point in se.mark_characters(dict(entry, points=[dict(p) for p in entry["points"]]))["points"]:
         try:
             kinds, args = zip(*point["args"]) if point["args"] else ((), ())
             typed = [i for i, k in enumerate(kinds) if typed_values.is_typed(k)]
             with deadline(2):
                 got = fn(*python_arguments(copy.deepcopy(list(args)), positions, nested, typed))
-            kind, want = point["expected"]
-            if typed_values.is_typed(kind):
-                ty = task["returns"][0]["type"]
-                dts = typed_values.datatypes_of(task)
-                same = typed_values.read_at(got, ty, dts) == typed_values.read_at(want, ty, dts)
-            else:
-                same = (isinstance(got, bool) == (kind == "bool")
-                        and to_t(got, kind) == se._as_interp_value(kind, want))
+            same = typed_values.same_value(se.result_value(task, got), se.expected_value(task, point))
+        except typed_values.Unreadable:
+            return "reference does not reproduce its tests"
         except Exception:
             return "reference does not run"
         if not same:
@@ -988,10 +929,8 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
              if [k for k, _v in p.get("args", [])] == kinds]
     positions = string_positions(entry)
     nested = nested_string_positions(entry)
-    # Positions the reader typed (t/typed_values.py) are drawn in their examples' shapes and read at the declared
-    # types; the result too, when its kind is typed.
+    # Typed literal arguments retain their Python shape when passed to the reference.
     typed = [i for i, k in enumerate(kinds) if typed_values.is_typed(k)]
-    typed_result = typed_values.is_typed(entry["points"][0]["expected"][0])
     dts = typed_values.datatypes_of(task)
     funs = interp.funs_of(task, task["body"])
     agreed = 0
@@ -1000,7 +939,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
     # then never counted. EvalPlus drops such an input and goes on (gen/util/__init__.py,
     # trusted_check_exec); so does this, counting what it dropped. A check stops early after
     # MAX_REFERENCE_TIMEOUTS draws the reference did not finish, so one task costs seconds.
-    skipped = {"reference did not finish": 0, "reference result has no t value": 0}
+    skipped = Counter()
     rejected = accepted = 0            # the completeness half: wrong outputs the ensures catches
     weak_witness = None
     # 2026-10-01: the mutants above are wrong outputs NEAR the right one, so a specification that
@@ -1053,6 +992,11 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         if any(a is None for i, a in enumerate(args) if i not in typed) or any(a is typed_values.NO_VALUE for a in args):
             return {"status": f"cannot draw {kinds}"}
         try:
+            env = bound_inputs(task["params"], args, positions, datatypes=dts, kinds=kinds)
+        except typed_values.Unreadable:
+            skipped["input has no t value"] += 1
+            continue
+        try:
             with deadline(5):
                 out = fn(*python_arguments(copy.deepcopy(args), positions, nested, typed))   # a deep copy shields the draw from a mutating reference
         except Timeout:
@@ -1064,13 +1008,9 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
             # it is incomplete on the input side. Timeouts are handled above and
             # deliberately do not reach here: not finishing is a different
             # failure from not being defined.
-            try:
-                env_in = bound_inputs(task["params"], args, positions, typed, dts)
-            except TypeError:
-                continue                     # no t value for the input: cannot ask
             st_in = interp.St()
             try:
-                admits = all(interp.ev(c, env_in, funs, st_in) is True
+                admits = all(interp.ev(c, env, funs, st_in) is True
                              for c in task.get("requires", []))
             except (interp.Undef, interp.Budget, RecursionError, ZeroDivisionError):
                 continue                     # undefined on this input is a rejection by refusal
@@ -1084,16 +1024,9 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
             continue
         reference_ran += 1
         try:
-            env = bound_inputs(task["params"], args, positions, typed, dts)
-            if typed_result:
-                env[task["returns"][0]["name"]] = typed_values.read_at(out, task["returns"][0].get("type"), dts)
-            else:
-                env[task["returns"][0]["name"]] = to_t(out, task["returns"][0].get("type"))
+            env[task["returns"][0]["name"]] = se.result_value(task, out)
         except (TypeError, typed_values.Unreadable):
             skipped["reference result has no t value"] += 1
-            continue
-        if not typed_result and not fits_type(env[task["returns"][0]["name"]], task["returns"][0].get("type")):
-            skipped["reference result has no t value"] += 1     # a seq where the task declares an int, and so on
             continue
         st = interp.St()
         try:
@@ -1115,7 +1048,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         # one? Nothing else in this project asks, and a specification that
         # cannot tell them apart is what the proven-but-wrong column is made of.
         for wrong in wrong_answers(env[task["returns"][0]["name"]], dts,
-                                   task["returns"][0].get("type") if typed_result else None):
+                                   task["returns"][0]["type"]):
             probe = dict(env)
             probe[task["returns"][0]["name"]] = wrong
             st2 = interp.St()
@@ -1135,7 +1068,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
                 rejected += 1
         right = env[task["returns"][0]["name"]]
         for other_args, other_out, other in answered[-CROSS_PER_DRAW:]:
-            if other == right:
+            if typed_values.same_value(other, right):
                 continue                   # the same answer is not a wrong one here
             probe = dict(env)
             probe[task["returns"][0]["name"]] = other
@@ -1156,7 +1089,8 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         answered.append((args, out, right))
     status = ("agrees" if agreed else
               "reference result has no t value" if skipped["reference result has no t value"] else
-              "reference did not finish" if skipped["reference did not finish"] else "no valid draws")
+              "reference did not finish" if skipped["reference did not finish"] else
+              "input has no t value" if skipped["input has no t value"] else "no valid draws")
     result = {"status": status, "draws": agreed, "outside_requires": outside, "unjudged_draws": unjudged}
     if any(skipped.values()):
         result["skipped"] = {k: v for k, v in skipped.items() if v}
@@ -1233,7 +1167,7 @@ def main() -> int:
     root = HERE / "out" / "spec-experiment"
     out_path = HERE / "out" / "spec-disagree.json"
     try:
-        prev = json.loads(out_path.read_text())
+        prev = typed_values.loads(out_path.read_text())
     except (OSError, ValueError):
         prev = {}
     tags = a.tags or sorted(p.name for p in root.glob("*") if (p / "kernels.md").exists())
@@ -1302,8 +1236,8 @@ def main() -> int:
             tally[key] += 1
             rows.append((tag, name, r))
             if key == "disagrees":
-                print(f"DISAGREES {tag}/{name}: ensures[{r['ensures']}] is false at args={r['args']}, "
-                      f"the problem's solution answers {r['reference_said']!r}")
+                print(f"DISAGREES {tag}/{name}: ensures[{r['ensures']}] is false at args={typed_values.literal_text(r['args'])}, "
+                      f"the problem's solution answers {typed_values.literal_text(r['reference_said'])}")
     print(f"\n{sum(tally.values())} tasks checked against their problem's own solution, {a.n} draws each: "
           f"{tally['agrees']} agree, {tally['disagrees']} disagree, {tally['other']} could not be checked")
     # A tag that produced no rows was NOT checked, whatever the command asked for,
@@ -1350,8 +1284,8 @@ def main() -> int:
              f"- disagree: {tally['disagrees']}", f"- could not be checked: {tally['other']}", ""]
     for tag, name, r in rows:
         if r["status"] == "disagrees":
-            lines.append(f"- `{tag}/{name}`: ensures[{r['ensures']}] false at `{r['args']}`, "
-                         f"the problem's solution answers `{r['reference_said']!r}`")
+            lines.append(f"- `{tag}/{name}`: ensures[{r['ensures']}] false at `{typed_values.literal_text(r['args'])}`, "
+                         f"the problem's solution answers `{typed_values.literal_text(r['reference_said'])}`")
     a.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # machine-readable, so loop_dataset.py can keep these out of a pool and preflight.py can count them
     # the program itself, not only its name: two tags can answer the same problem, and only the answer whose
@@ -1388,7 +1322,7 @@ def main() -> int:
                          "only": a.only, "counts": tally, "checked_nothing": empty,
                          "when": datetime.datetime.now(datetime.timezone.utc).isoformat()}]}
     temp = out_path.with_suffix(".tmp")
-    temp.write_text(json.dumps(updated, indent=1) + "\n", encoding="utf-8")
+    temp.write_text(typed_values.dumps(updated, indent=1) + "\n", encoding="utf-8")
     temp.replace(out_path)
     # relative_to raises when --out is outside the repository or given as a
     # relative path from elsewhere, which failed a run on 2026-09-19 AFTER the

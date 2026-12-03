@@ -79,6 +79,7 @@ import behavioural_decontam as bd                               # noqa: E402
 import loop_filter                                              # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import surface                                                  # noqa: E402
+import typed_values
 import twin_draws                                               # noqa: E402
 
 LINEAGE = HERE / "vericoding-mbpp-lineage.json"
@@ -194,6 +195,8 @@ def without_argument(points: list[dict], i: int) -> list[dict]:
     for point in points:
         q = copy.deepcopy(point)
         del q["args"][i]
+        if "char_args" in q:
+            q["char_args"] = [j if j < i else j - 1 for j in q["char_args"] if j != i]
         out.append(q)
     return out
 
@@ -241,7 +244,7 @@ def draw_check(task: dict, tid: int, entry: dict, runner: bd.Runner, dropped: li
     draws = bd.draws_for(tid, entry, n=twin_draws.DRAWS, seed=twin_draws.SEED)
     if draws is None:
         return twin_draws._decided(check, "cannot draw", f"spec_check.draw has no draw for the kinds {kinds}")
-    expected = entry["points"][0]["expected"]
+    point = without_argument(entry["points"][:1], i)[0]
     shapes = runner.shapes[tid]
     for args in draws:
         check["draws"] += 1
@@ -250,25 +253,25 @@ def draw_check(task: dict, tid: int, entry: dict, runner: bd.Runner, dropped: li
         if not all(twin_draws.faithful(a, s) for a, s in zip(args, shapes)):
             check["unfaithful"] += 1
             continue
-        mine = twin_draws.program_answer(task, kinds[:i] + kinds[i + 1:], args[:i] + args[i + 1:], expected)
+        mine = twin_draws.program_answer(task, kinds[:i] + kinds[i + 1:], args[:i] + args[i + 1:], point)
         if mine[0] != "ok":
-            check["program_silent"] += 1
+            check["no_t_reading" if mine[0] == "type" else "program_silent"] += 1
             continue
         theirs = runner.call(tid, tuple(args))
         if theirs[0] != "ok":
             check["reference_silent"] += 1
             continue
-        reading = twin_draws.read_answer(theirs[1], mine[1])
+        reading = twin_draws.read_answer(theirs[1], task)
         if reading is None:
             check["no_t_reading"] += 1
             continue
         check["answered_by_both"] += 1
-        if reading == mine[1]:
+        if typed_values.same_value(reading, mine[1]):
             check["agreed"] += 1
             continue
         check["differed"] += 1
-        check.setdefault("witness", {"input": bd._brief(list(args)), "program": bd._brief(mine[1]),
-                                     "reference": bd._brief(theirs[1])})
+        check.setdefault("witness", {"input": list(args), "program": mine[1],
+                                     "reference": theirs[1]})
     if check["differed"]:
         fraction = check["differed"] / check["answered_by_both"]
         check["differ_fraction"] = round(fraction, 4)
@@ -517,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{len({(f['file'], f['line']) for f in result['out_of_the_panels']})} rows match a problem already "
               f"out of the panels ({a.panels.name}); not refused")
     if a.json:
-        a.json.write_text(json.dumps({"rule": RULE, "sources": SOURCES, **result}, indent=1) + "\n", encoding="utf-8")
+        a.json.write_text(typed_values.dumps({"rule": RULE, "sources": SOURCES, **result}, indent=1) + "\n", encoding="utf-8")
     if a.write_policy:
         a.write_policy.write_text(json.dumps(policy_of(result, a.rows, a.split), indent=1) + "\n", encoding="utf-8")
         print(f"wrote {a.write_policy}")

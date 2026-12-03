@@ -52,6 +52,15 @@ def _bash_runs() -> bool:
 
 
 def pytest_collection_modifyitems(config, items):
+    # These standalone engine checks run the translated Python through the sandbox.
+    handbacks = {"test_autonomy.py": "test_every_routine", "test_concurrency.py": "test_twins_and_hand_back",
+                 "test_floats.py": "test_twins_and_hand_back", "test_heap.py": "test_hand_back"}
+    sandbox_tests = [item for item in items if handbacks.get(item.path.name) == item.name]
+    if sandbox_tests:
+        import py_sandbox
+        if not py_sandbox.available():
+            for item in sandbox_tests:
+                item.add_marker(pytest.mark.skip(reason="the translated Python runs in the sandbox"))
     if _bash_runs():
         return
     skip = pytest.mark.skip(reason="a shell-script or lab-tool test; this machine has no bash that runs a command")

@@ -54,7 +54,6 @@ from __future__ import annotations
 import argparse
 import ast
 import copy
-import json
 import random
 import sys
 from pathlib import Path
@@ -95,7 +94,7 @@ _DRAWS = {
 # sandbox, and the values are few and plain, because a person reads them as examples.
 _LISTS = {"list", "List", "Sequence", "Iterable", "Collection", "MutableSequence"}
 _TUPLES = {"tuple", "Tuple"}
-# A dict and a set: their values cross into the sandbox as literal text (t/typed_values.py), not JSON.
+# Typed JSON preserves dict keys and set elements across the sandbox.
 _DICTS = {"dict", "Dict", "Mapping", "MutableMapping"}
 _SETS = {"set", "Set", "frozenset", "FrozenSet", "AbstractSet", "MutableSet"}
 _ANY = {"Any", "object", "T", "S", "U", "K", "V"}              # a value of any type: numbers are drawn for it
@@ -181,26 +180,8 @@ def _pool(kind: str, inside: bool = False) -> list:
     return out
 
 
-def _rebuilt(kind: str, a: str, depth: int = 0) -> str:
-    """The expression that makes `a`, a value as the sandbox was handed it, the kind again: values cross into the
-    sandbox as JSON, where every tuple is a list."""
-    head, inner, variadic = _parts(kind)
-    x = f"_x{depth}"
-    if head == "list":
-        e = _rebuilt(inner[0], x, depth + 1)
-        return a if e == x else f"[{e} for {x} in {a}]"
-    if head == "tuple" and variadic:
-        e = _rebuilt(inner[0], x, depth + 1)
-        return f"tuple({a})" if e == x else f"tuple({e} for {x} in {a})"
-    if head == "tuple":                                         # of another length than annotated, it is still made a tuple
-        parts = ", ".join(_rebuilt(k, f"{a}[{j}]", depth + 1) for j, k in enumerate(inner))
-        return f"(({parts},) if len({a}) == {len(inner)} else tuple({a}))"
-    return a
-
-
 def fit(value, kind: str):
-    """A value someone wrote with lists or with tuples, written as the kind writes it: what _rebuilt does inside
-    the sandbox, done to the value that is shown."""
+    """Rebuild a literal using the container types in the Python annotation."""
     head, inner, variadic = _parts(kind)
     if head == "dict" and isinstance(value, dict):
         return {fit(k, inner[0]): fit(x, inner[1]) for k, x in value.items()}
@@ -211,37 +192,6 @@ def fit(value, kind: str):
     if head == "list" or variadic:
         return (list if head == "list" else tuple)(fit(v, inner[0]) for v in value)
     return tuple(fit(v, k) for v, k in zip(value, inner)) if len(value) == len(inner) else tuple(value)
-
-
-def _literal_kinds(kinds: list) -> bool:
-    """Whether some kind holds a dict or a set, which JSON cannot carry into the sandbox."""
-    return any("dict[" in k or "set[" in k for k in kinds)
-
-
-def _wrapper(fn: str, kinds: list) -> str:
-    """The function called with one list of arguments, its result as text: appended to the code the sandbox loads.
-    Where a kind holds a dict or a set the arguments arrive as one literal's text instead, every tuple, set and dict
-    already itself (t/typed_values.py)."""
-    if _literal_kinds(kinds):
-        return (f"\n\ndef _t_repr_call(_t_text):\n    import ast as _t_ast\n"
-                f"    return repr({fn}(*_t_ast.literal_eval(_t_text)))\n")
-    args = ", ".join(_rebuilt(k, f"args[{i}]") for i, k in enumerate(kinds))
-    return f"\n\ndef _t_repr_call(args):\n    return repr({fn}({args}))\n"
-
-
-def _shown_literal(v) -> str:
-    """A value as a test writes it: repr, with a set's elements in a fixed order (a set of strings prints in an order
-    that changes from one run of Python to the next)."""
-    if isinstance(v, (set, frozenset)):
-        return "{" + ", ".join(sorted((_shown_literal(x) for x in v))) + "}" if v else "set()"
-    if isinstance(v, dict):
-        return "{" + ", ".join(f"{_shown_literal(k)}: {_shown_literal(x)}" for k, x in v.items()) + "}"
-    if isinstance(v, tuple):
-        inner = ", ".join(_shown_literal(x) for x in v)
-        return f"({inner},)" if len(v) == 1 else f"({inner})"
-    if isinstance(v, list):
-        return "[" + ", ".join(_shown_literal(x) for x in v) + "]"
-    return repr(v)
 
 
 READ = "int, bool, str, list[...], tuple[...], dict[...] and set[...] of them"   # what a refusal tells the person to annotate with
@@ -326,16 +276,15 @@ def drawn_tests(function: dict, want: int = EXAMPLES, seed: int = 0) -> list[str
         raise Refused(f"no --test was given and {unread(function)}; annotate each parameter ({READ}) or give an "
                       f"example with --test \"assert {function['fn']}(...) == ...\"")
     out = []
-    literal = _literal_kinds(function["kinds"])
-    with py_sandbox.Session(function["code"] + _wrapper(function["fn"], function["kinds"]), "_t_repr_call") as session:
+    with py_sandbox.Session(function["code"] + typed_values.wrapper(function["fn"]), typed_values.LITERAL_CALL) as session:
         for args in drawn_inputs(function["kinds"], want, seed):
             try:
-                value = session.call(typed_values.encode(list(args)) if literal else [list(args)])
+                value = typed_values.decode(session.call(typed_values.encode(list(args))))
             except (py_sandbox.CallError, py_sandbox.CallTimeout, py_sandbox.Unrepresentable):
                 continue
-            if isinstance(value, str):
-                shown = _shown_literal if literal else repr
-                out.append(f"assert {function['fn']}({', '.join(shown(a) for a in args)}) == {value}")
+            if value is not typed_values.NO_VALUE:
+                shown = ", ".join(typed_values.literal_text(a) for a in args)
+                out.append(f"assert {function['fn']}({shown}) == {typed_values.literal_text(value)}")
             if len(out) >= want:
                 break
     return out
@@ -436,8 +385,7 @@ def _false_at(spec: dict, entry: dict) -> str | None:
             env, refusal = se.bind_point(spec, point)
             if refusal is not None:
                 return None
-            kind, value = se.expected_value(spec, point)
-            env[ret] = se._as_interp_value(kind, value)
+            env[ret] = se.expected_value(spec, point)
             st = interp.St()
             try:
                 if not all(interp.ev(c, env, funs, st) for c in spec.get("requires", [])):
@@ -510,7 +458,7 @@ def _by_answers(out: dict, entry: dict, function: dict, student, answers: int, m
         if not v["passes"]:
             a = v.get("agreement") or {}
             if a.get("status") == "disagrees" and a.get("args") is not None:
-                call = f"{fn}({', '.join(json.dumps(x) for x in a['args'])}) == {json.dumps(a.get('reference_said'))}"
+                call = f"{fn}({', '.join(typed_values.literal_text(x) for x in a['args'])}) == {typed_values.literal_text(a.get('reference_said'))}"
                 _refuse(out, "answers", label, "specification check",
                         f"{_ensures(c['task'])} is false at your function's own answer `{call}`", at=call, **_held(v))
             else:
@@ -624,7 +572,7 @@ def _by_specification(out: dict, entry: dict, function: dict, student, specs: in
             continue
         a = v.get("agreement") or {}
         if a.get("status") == "disagrees" and a.get("args") is not None:
-            call = f"{fn}({', '.join(json.dumps(x) for x in a['args'])}) == {json.dumps(a.get('reference_said'))}"
+            call = f"{fn}({', '.join(typed_values.literal_text(x) for x in a['args'])}) == {typed_values.literal_text(a.get('reference_said'))}"
             false_at.append(call)
             _refuse(out, "specification", k["source"], "specification check",
                     f"{_ensures(k['task'])} is false at your function's own answer `{call}`", at=call, **_held(v))
@@ -731,7 +679,7 @@ def main(argv: list[str] | None = None) -> int:
                whole=a.whole)
     print(render(r, drawn))
     if a.json:
-        a.json.write_text(json.dumps(r, indent=1, default=str) + "\n", encoding="utf-8")
+        a.json.write_text(typed_values.dumps(r, indent=1) + "\n", encoding="utf-8")
     shown = r["shown"] or {}
     if a.save_t and shown:
         a.save_t.write_text(shown["program"].rstrip() + "\n", encoding="utf-8")

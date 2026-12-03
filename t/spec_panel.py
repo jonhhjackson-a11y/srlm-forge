@@ -37,6 +37,7 @@ fewer than 10 usable inputs is never a candidate, so the panel leans toward func
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import multiprocessing as mp
@@ -50,6 +51,7 @@ sys.path.insert(0, str(HERE))
 import heldout_audit                                            # noqa: E402
 import interp                                                   # noqa: E402
 import spec_experiment as se                                    # noqa: E402
+import typed_values
 import surface                                                  # noqa: E402
 
 INPUTS = 120                  # inputs of the document's own domain its requires admits, at most
@@ -59,7 +61,7 @@ NEAR = 0.10                   # differing on fewer than this share is the same f
 SOURCES = ("https://ar5iv.labs.arxiv.org/html/2305.01210", "https://arxiv.org/html/2602.12413v1",
            "https://arxiv.org/abs/2311.04850")
 _STEM = re.compile(r"vericoding_([A-Za-z]{2}\d{4})")
-_SILENT = (interp.Undef, interp.Budget, RecursionError, ZeroDivisionError, TypeError, ValueError, KeyError,
+_SILENT = (typed_values.Unreadable, interp.Undef, interp.Budget, RecursionError, ZeroDivisionError, TypeError, ValueError, KeyError,
            IndexError, AttributeError, OverflowError)
 
 
@@ -81,7 +83,7 @@ def signature(task: dict) -> tuple:
     return (tuple(str(p["type"]) for p in task["params"]), str(task["returns"][0]["type"]))
 
 
-def run(task: dict, values: list):
+def run(task: dict, values: list, skipped=None, source="candidate"):
     """The program's answer on these argument values, or None when it gives none (its requires excludes them,
     the interpreter finds them undefined or runs out of budget)."""
     env = {p["name"]: v for p, v in zip(task["params"], values)}
@@ -94,19 +96,23 @@ def run(task: dict, values: list):
         ret = task["returns"][0]["name"]
         env2[ret] = None
         interp.exec_body(task["body"], env2, funs, st)
-        return env2[ret]
+        return se.result_value(task, env2[ret], runtime=True)
+    except typed_values.Unreadable:
+        if skipped is not None:
+            skipped[f"{source} result has no t value"] += 1
+        return None
     except _SILENT:
         return None
 
 
-def inputs(task: dict, n: int = INPUTS, limit: int = DOMAIN_LIMIT) -> list[tuple[list, object]]:
+def inputs(task: dict, n: int = INPUTS, limit: int = DOMAIN_LIMIT, skipped=None) -> list[tuple[list, object]]:
     """(argument values, the program's answer) for inputs of the program's own domain that it answers."""
     names = [(p["name"], p["type"]) for p in task["params"]]
     out = []
     try:
         for env in interp.domain(task, names, limit):
             values = [env[name] for name, _ in names]
-            answer = run(task, values)
+            answer = run(task, values, skipped, "reference")
             if answer is not None:
                 out.append((values, answer))
                 if len(out) >= n:
@@ -116,15 +122,21 @@ def inputs(task: dict, n: int = INPUTS, limit: int = DOMAIN_LIMIT) -> list[tuple
     return out
 
 
-def compare(reference_inputs: list[tuple[list, object]], program: dict) -> tuple[int, int]:
+def compare(reference_inputs: list[tuple[list, object]], program: dict, skipped=None) -> tuple[int, int]:
     """(inputs both answer, inputs they answer alike)."""
     both = agree = 0
     for values, want in reference_inputs:
-        got = run(program, values)
+        got = run(program, values, skipped)
         if got is None:
             continue
+        try:
+            expected = se.result_value(program, want, runtime=True)
+        except typed_values.Unreadable:
+            if skipped is not None:
+                skipped["reference result has no t value"] += 1
+            continue
         both += 1
-        agree += int(got == want and isinstance(got, bool) == isinstance(want, bool))
+        agree += int(typed_values.same_value(got, expected))
     return both, agree
 
 
@@ -172,14 +184,15 @@ def _matching_rows(item: tuple[str, str]) -> tuple[str, dict]:
     task = parse_program(block)
     if task is None:
         return key, {"usable": 0, "rows": None}
-    ins = inputs(task)
+    skipped = Counter()
+    ins = inputs(task, skipped=skipped)
     if len(ins) < MIN_BOTH:
-        return key, {"usable": len(ins), "rows": None}
+        return key, {"usable": len(ins), "rows": None, "skipped": dict(skipped)}
     sig, rows = signature(task), set()
     for other, holders in _PROGRAMS.values():
-        if signature(other) == sig and not holders <= rows and same(*compare(ins, other)):
+        if signature(other) == sig and not holders <= rows and same(*compare(ins, other, skipped)):
             rows |= holders
-    return key, {"usable": len(ins), "rows": sorted(rows)}
+    return key, {"usable": len(ins), "rows": sorted(rows), "skipped": dict(skipped)}
 
 
 def matching_rows(rows: list[dict], references: dict[str, str], jobs: int = 8) -> dict[str, dict]:

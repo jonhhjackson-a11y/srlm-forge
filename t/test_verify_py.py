@@ -293,9 +293,6 @@ def test_small_values_are_built_for_any_kind_and_tuples_are_put_back_after_the_c
     for kind in ("list[tuple[str, int]]", "tuple[list[int], int]", "list[list[list[int]]]", "tuple[bool, ...]"):
         pool = verify_py._pool(kind)
         assert 3 <= len(pool) <= 8 and len({repr(v) for v in pool}) == len(pool)
-    assert verify_py._wrapper("f", ["int", "tuple[int, ...]", "list[tuple[int, int]]", "tuple[tuple[int, ...], ...]", "list[list[int]]"]).strip() == (
-        "def _t_repr_call(args):\n    return repr(f(args[0], tuple(args[1]), [((_x0[0], _x0[1],) if len(_x0) == 2 else tuple(_x0)) for _x0 in args[2]], "
-        "tuple(tuple(_x0) for _x0 in args[3]), args[4]))")
     # a value written with lists is shown as the kind writes it, and a tuple of another length than annotated stays whole
     assert verify_py.fit([[1, 2], [3, 4, 5]], "list[tuple[int, int]]") == [(1, 2), (3, 4, 5)]
     assert verify_py.fit(([1, 2], 3), "tuple[tuple[int, ...], int]") == ((1, 2), 3) and verify_py.fit(5, "list[int]") == 5

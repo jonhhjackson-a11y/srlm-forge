@@ -48,6 +48,7 @@ LOCALLM = HERE.parent / "locallm"
 sys.path.insert(0, str(HERE))
 
 import spec_experiment as se                                    # noqa: E402
+import typed_values
 import head_align_corpus                                        # noqa: E402
 import loop_filter                                               # noqa: E402
 import surface                                                  # noqa: E402
@@ -165,8 +166,8 @@ def examples(entry: dict, n: int = 2) -> str:
     lines = []
     for point in discriminative(entry.get("points", []), n):
         try:
-            args = ", ".join(json.dumps(value) for _kind, value in point["args"])
-            lines.append(f"Example: {entry['fn']}({args}) == {json.dumps(point['expected'][1])}\n")
+            args = ", ".join(typed_values.literal_text(value) for _kind, value in point["args"])
+            lines.append(f"Example: {entry['fn']}({args}) == {typed_values.literal_text(point['expected'][1])}\n")
         except (KeyError, IndexError, TypeError, ValueError):
             continue          # a point this shape cannot be printed is simply not shown
     return "".join(lines)

@@ -53,6 +53,7 @@ T = Path(__file__).resolve().parent
 sys.path.insert(0, str(T))
 
 import loop_filter                                              # noqa: E402
+import typed_values
 import loop_locallm                                             # noqa: E402
 import spec_check                                               # noqa: E402
 import spec_experiment as se                                    # noqa: E402
@@ -90,7 +91,7 @@ def load_split(path: Path) -> tuple[set[int], set[int], str]:
 
 def load_disagree(path: Path) -> tuple[dict, dict]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = typed_values.loads(path.read_text(encoding="utf-8"))
         results, programs = data["results"], data["programs"]
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
         raise SystemExit(f"cannot read the specification verdicts {path} (results and programs are required): {error}")
@@ -327,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"refusing to write unsafe pairs: {detail}")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pairs), encoding="utf-8")
+    out.write_text("".join(typed_values.dumps(p, ensure_ascii=False) + "\n" for p in pairs), encoding="utf-8")
     report = Path(args.report)
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(report_text(summary), encoding="utf-8")

@@ -28,11 +28,8 @@ name a datatype the task must declare: `{"option": T}` (None or a T) and `{"sum"
 strings and lists of ints). The point carries the type as its kind, `t:` and the type as JSON, so that no other kind
 ("int", "seq", "seq-of-seq", ...) is ever confused with one of these.
 
-Crossing into the sandbox. A person's function runs in t/py_sandbox.py, whose calls cross as JSON: no tuple, no
-set, no dict with a key that is not a string. So for these values the code loaded there gets one more function,
-which takes the arguments as the text of a Python literal and gives back the text of its result's literal
-(`wrapper`), read on this side by `ast.literal_eval` again. verify_py's `_t_repr_call` already sends results back
-as `repr` text; this sends the arguments the same way. The sandbox itself is not changed.
+The sandbox transports JSON. The wrapper sends arguments and returns results with the same tagged JSON codec
+that writes the comparison records. Tuples, sets and compound map keys keep their types across both boundaries.
 
 Drawn inputs (`draw`) keep each example's shape, as spec_check.draw does for the kinds it knows: a str stays a str
 of about the same length and alphabet, a tuple keeps its length and the kinds of its components, a dict draws keys
@@ -42,6 +39,10 @@ from __future__ import annotations
 
 import ast
 import json
+import math
+import inspect
+import textwrap
+from fractions import Fraction
 import random
 import sys
 from pathlib import Path
@@ -49,6 +50,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import evidence_json
 import interp                                                   # noqa: E402
 
 PREFIX = "t:"
@@ -401,10 +403,26 @@ def _fits_kind(v, field_type) -> bool:
 def read_at(v, ty, dts: dict | None = None):
     """The test value `v` as the interpreter's value of the declared type `ty` (`dts`: the task's datatypes by name);
     Unreadable when the type cannot hold it as it is."""
-    dts = dts or {}
-    if v is NO_VALUE:
+    try:
+        return _read_at(v, ty, dts or {})
+    except (RecursionError, ValueError, TypeError, OverflowError) as why:
+        raise Unreadable(f"value has no reading at the declared type ({type(why).__name__})") from None
+
+
+def _read_at(v, ty, dts):
+    if v is NO_VALUE or isinstance(v, evidence_json.Unencoded):
         raise Unreadable("the function answered no literal")
+    if ty == "seq-of-seq":
+        ty = {"seq": "seq"}
+    if ty == "real" and isinstance(v, (int, Fraction)) and not isinstance(v, bool):
+        return Fraction(v)
+    if ty == "float" and isinstance(v, float) and math.isfinite(v):
+        return v
+    if ty == "array":
+        ty = "seq"
     if ty == "int":
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
         if isinstance(v, int) and not isinstance(v, bool):
             return v
         if isinstance(v, str) and len(v) == 1:
@@ -437,17 +455,22 @@ def read_at(v, ty, dts: dict | None = None):
             return out
         raise Unreadable(f"{type(v).__name__} where a set is declared")
     if k == "pair":
+        if isinstance(v, interp.Pair):
+            v = (v.a, v.b)
         if isinstance(v, (list, tuple)) and len(v) == 2:
             return interp.Pair(read_at(v[0], inner[0], dts), read_at(v[1], inner[1], dts))
         raise Unreadable(f"{type(v).__name__} where a pair is declared")
     if k == "tuple":
+        if isinstance(v, interp.Tup):
+            v = v.items
         if isinstance(v, (list, tuple)) and len(v) == len(inner):
             return interp.Tup(tuple(read_at(x, t, dts) for x, t in zip(v, inner)))
         raise Unreadable(f"{type(v).__name__} where a tuple of {len(inner)} is declared")
     if k == "map":
-        if isinstance(v, dict):
-            pairs = [(read_at(a, inner[0], dts), read_at(b, inner[1], dts)) for a, b in v.items()]
-            if len({repr(interp._tv(a)) for a, _b in pairs}) != len(pairs):
+        if isinstance(v, (dict, interp.MapV)):
+            items = v.items if isinstance(v, interp.MapV) else v.items()
+            pairs = [(read_at(a, inner[0], dts), read_at(b, inner[1], dts)) for a, b in items]
+            if len({interp._tv(a) for a, _b in pairs}) != len(pairs):
                 raise Unreadable("two keys of the dict are one key once read")
             return interp.MapV.of(pairs)
         raise Unreadable(f"{type(v).__name__} where a map is declared")
@@ -458,6 +481,12 @@ def read_at(v, ty, dts: dict | None = None):
 
 def _read_ctor(v, name: str, dts: dict):
     ctors = _ctors(dts, name)
+    if isinstance(v, interp.Ctor):
+        for ctor in ctors:
+            fields = ctor.get("fields", [])
+            if (v.dtype, v.ctor, len(v.args)) == (name, ctor["name"], len(fields)):
+                return interp.Ctor(name, v.ctor, tuple(runtime_value(x, f["type"], dts) for x, f in zip(v.args, fields)))
+        raise Unreadable(f"constructor does not fit {name}")
     bare = [c for c in ctors if not c.get("fields")]
     one = [c for c in ctors if len(c.get("fields") or []) == 1]
     if v is None:
@@ -473,7 +502,9 @@ def _read_ctor(v, name: str, dts: dict):
         return interp.Ctor(name, one[0]["name"], (read_at(v, _field_type(one[0]), dts),))
     # one of several kinds: the constructor whose field is this value's kind; a str and a list are both a seq, so
     # where two constructors take a seq the names the question suggested (Str, Seq) decide, and nothing else does
-    fit = [c for c in one if _fits_kind(v, _field_type(c))]
+    fit = [c for c in one if fits(v, _field_type(c), dts)]
+    preferred = [c for c in fit if _fits_kind(v, _field_type(c))]
+    fit = preferred or fit
     if len(fit) > 1 and isinstance(v, (str, list, tuple)):
         hint = "Str" if isinstance(v, str) else "Seq"
         fit = [c for c in fit if c["name"] == hint] or fit
@@ -486,6 +517,18 @@ def datatypes_of(task: dict) -> dict:
     return {d["name"]: d for d in task.get("datatypes", []) or []}
 
 
+def runtime_value(value, ty, dts=None):
+    """Require the interpreter's own representation at every level of the declared type."""
+    result = read_at(value, ty, dts)
+    if not same_value(interp.as_declared(value, ty), result):
+        raise Unreadable(f"interpreter result does not fit {ty!r}")
+    return result
+
+
+def same_value(left, right):
+    return interp._tv(left) == interp._tv(right)
+
+
 def fits(v, ty, dts: dict | None = None) -> bool:
     try:
         read_at(v, ty, dts)
@@ -494,54 +537,62 @@ def fits(v, ty, dts: dict | None = None) -> bool:
         return False
 
 
+def literal_text(v) -> str:
+    """A value as a test writes it: repr, with a set's elements in a fixed order (a set of strings prints in an order
+    that changes from one run of Python to the next)."""
+    if isinstance(v, (set, frozenset)):
+        return "{" + ", ".join(sorted((literal_text(x) for x in v))) + "}" if v else "set()"
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{literal_text(k)}: {literal_text(x)}" for k, x in v.items()) + "}"
+    if isinstance(v, tuple):
+        inner = ", ".join(literal_text(x) for x in v)
+        return f"({inner},)" if len(v) == 1 else f"({inner})"
+    if isinstance(v, list):
+        return "[" + ", ".join(literal_text(x) for x in v) + "]"
+    if isinstance(v, int) and v.bit_length() > 4096:
+        return hex(v)
+    try:
+        return repr(v)
+    except (ValueError, RecursionError):
+        return dumps(v)
+
+
+# --------------------------------------------------------------- evidence files --
+
+def json_record(record):
+    return evidence_json.json_record(record, interp)
+
+
+def dumps(record, **options):
+    return evidence_json.dumps(record, interp, **options)
+
+
+def loads(text):
+    return evidence_json.loads(text, interp)
+
+
 # ------------------------------------------------------------------ the crossing --
 
-# Appended to the person's code in the sandbox: the arguments arrive as one literal's text, the result leaves as
-# its literal's text, a dict, list, tuple or set of another class (a Counter, a defaultdict, a namedtuple) written
-# as the plain one it compares equal to. A value with no literal (an object) leaves as text literal_eval refuses.
-_WRAPPER = '''
-
-def {name}(_t_text):
-    import ast as _t_ast
-
-    def _t_plain(v, depth=0):
-        if depth > 40:
-            raise TypeError("nested too deep")
-        if isinstance(v, dict):
-            return {{_t_plain(k, depth + 1): _t_plain(x, depth + 1) for k, x in v.items()}}
-        if isinstance(v, (set, frozenset)):
-            return {{_t_plain(x, depth + 1) for x in v}}
-        if isinstance(v, tuple):
-            return tuple(_t_plain(x, depth + 1) for x in v)
-        if isinstance(v, list):
-            return [_t_plain(x, depth + 1) for x in v]
-        if v is None or isinstance(v, (bool, int, float, str)):
-            return v
-        raise TypeError(type(v).__name__)
-    _t_out = {fn}(*_t_ast.literal_eval(_t_text))      # what the function raises is the function's
-    try:
-        return repr(_t_plain(_t_out))
-    except TypeError:
-        return "<no literal>"
-'''
-
-
 def wrapper(fn: str) -> str:
-    return _WRAPPER.format(name=LITERAL_CALL, fn=fn)
+    """Give the sandbox the same literal codec without access to the repository."""
+    source = textwrap.indent(inspect.getsource(evidence_json), "    ")
+    return (f"\n\ndef _t_evidence_codec():\n{source}\n"
+            "    return loads, dumps\n"
+            f"def {LITERAL_CALL}(text, codec=_t_evidence_codec()):\n"
+            f"    value = {fn}(*codec[0](text, strict=True))\n"
+            f"    return codec[1](value)\n")
 
 
 def encode(args: list) -> list:
-    """A call's arguments as the one JSON string the wrapper takes."""
-    return [repr(tuple(args))]
+    """Carry the call as one JSON string through the ordinary sandbox argument list."""
+    return [evidence_json.dumps(args)]
 
 
 def decode(text):
-    """The wrapper's answer as the value it is; NO_VALUE for an answer that is no literal."""
-    if not isinstance(text, str):
-        return NO_VALUE
+    """Read Python literals and refuse any unrepresentable member of the answer."""
     try:
-        return ast.literal_eval(text)
-    except (ValueError, SyntaxError, MemoryError, RecursionError, TypeError):
+        return evidence_json.loads(text, strict=True)
+    except (ValueError, TypeError, IndexError, RecursionError, ArithmeticError):
         return NO_VALUE
 
 
@@ -729,8 +780,8 @@ def mutations(value, datatypes: dict | None = None, limit: int = 12, ty=None) ->
         out += [(m,) + value[1:] for m in near(value[0])[:3]]
     seen, unique = set(), []
     for m in out:
-        k = repr(interp._tv(m))
-        if m != value and k != repr(interp._tv(value)) and k not in seen:
+        k = interp._tv(m)
+        if m != value and k != interp._tv(value) and k not in seen:
             seen.add(k)
             unique.append(m)
     return unique[:limit]
@@ -750,10 +801,8 @@ def compound(x) -> bool:
 
 def fits_value(x, ty) -> bool:
     """Whether an interpreter value is of the plain type `ty` (int, bool, seq), for a constructor's field."""
-    if ty == "int":
-        return isinstance(x, int) and not isinstance(x, bool)
-    if ty == "bool":
-        return isinstance(x, bool)
-    if ty == "seq":
-        return isinstance(x, tuple) and all(isinstance(y, int) and not isinstance(y, bool) for y in x)
-    return False
+    try:
+        runtime_value(x, ty)
+    except Unreadable:
+        return False
+    return True

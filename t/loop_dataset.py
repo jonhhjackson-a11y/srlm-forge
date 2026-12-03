@@ -80,6 +80,7 @@ if str(HERE) not in sys.path:
 import harness          # noqa: E402
 import interp           # noqa: E402
 import mbpp_dfy         # noqa: E402
+import typed_values     # noqa: E402
 import spec_experiment  # noqa: E402
 import spec_check       # noqa: E402
 import surface          # noqa: E402
@@ -173,7 +174,7 @@ def round0_positives(pool: dict) -> tuple[list[dict], list[tuple]]:
     d = spec_experiment.outdir(ROUND0_TAG)
     ext = json.loads((d / "extract.json").read_text(encoding="utf-8"))
     tests_path = d / "tests.json"
-    tests = json.loads(tests_path.read_text(encoding="utf-8")) if tests_path.exists() else {}
+    tests = typed_values.loads(tests_path.read_text(encoding="utf-8")) if tests_path.exists() else {}
     cols, cells = spec_experiment.parse_kernel_table(d / "kernels.md")
 
     positives, skipped = [], []
@@ -442,7 +443,7 @@ def load_tag_dir(tag: str) -> dict:
     ext_path = d / "extract.json"
     ext = json.loads(ext_path.read_text(encoding="utf-8")) if ext_path.exists() else {}
     tests_path = d / "tests.json"
-    tests = json.loads(tests_path.read_text(encoding="utf-8")) if tests_path.exists() else {}
+    tests = typed_values.loads(tests_path.read_text(encoding="utf-8")) if tests_path.exists() else {}
     cols, cells = spec_experiment.parse_kernel_table(d / "kernels.md")
     return {"tag": tag, "dir": d, "extract": ext, "tests": tests, "cols": cols, "cells": cells}
 

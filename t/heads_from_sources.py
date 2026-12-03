@@ -74,6 +74,7 @@ sys.path.insert(0, str(HERE))
 
 import head_align_corpus                                        # noqa: E402
 import loop_filter                                              # noqa: E402
+import typed_values
 import loop_locallm                                             # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 
@@ -284,8 +285,8 @@ def example_lines(task: dict, points: list) -> list[str]:
     lines = []
     for point in loop_locallm.discriminative(points, 2):
         try:
-            args = ", ".join(json.dumps(value) for _kind, value in point["args"])
-            lines.append(f"{task['name']}({args}) == {json.dumps(point['expected'][1])}")
+            args = ", ".join(typed_values.literal_text(value) for _kind, value in point["args"])
+            lines.append(f"{task['name']}({args}) == {typed_values.literal_text(point['expected'][1])}")
         except (KeyError, IndexError, TypeError, ValueError):
             continue
     return lines

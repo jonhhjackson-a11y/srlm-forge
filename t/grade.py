@@ -240,8 +240,7 @@ def cmd_replies(args) -> dict:
 
     (args.out / "extract.json").write_text(
         json.dumps(extract_results, indent=1), encoding="utf-8")
-    (args.out / "tests.json").write_text(
-        json.dumps(tests_results, indent=1), encoding="utf-8")
+    se.write_record(args.out / "tests.json", tests_results)
     return {"extract": extract_results, "tests": tests_results}
 
 

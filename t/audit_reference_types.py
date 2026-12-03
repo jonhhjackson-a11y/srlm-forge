@@ -38,6 +38,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import spec_check                                                # noqa: E402
+import typed_values
 
 
 class _Timeout(Exception):
@@ -133,8 +134,6 @@ def classify(entry: dict, draws: int = 200, seed: int = 0) -> dict | None:
     # "same" means the same on every draw: a reference that agrees on some draws and raises on others is "mixed"
     kind = ("differs" if differs else "raises" if raised and not ran else "same" if ran and not raised
             else "mixed" if ran else "unclassified")
-    if witness is not None:
-        witness = json.loads(json.dumps(witness, default=repr))        # a set or other non-JSON value is kept as text
     return {"class": kind, "raised": raised, "differs": differs, "same": same,
             "string_refused": string_refused, "witness": witness}
 
@@ -168,7 +167,7 @@ def main(argv=None) -> int:
         report["sets"][name] = {"summary": summary, "problems": {str(t): r for t, r in rows.items()}}
         print(name, json.dumps(summary))
     if a.out:
-        a.out.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+        a.out.write_text(typed_values.dumps(report, indent=1) + "\n", encoding="utf-8")
     return 0
 
 
