@@ -206,9 +206,10 @@ def main(argv=None) -> int:
         tiers = {}
         for r in results:
             tiers[r["tier"]] = tiers.get(r["tier"], 0) + 1
+        tests_or_better = rl_reward.ORDER[rl_reward.ORDER.index("tests"):]
         stats = {"step": step, "reward_mean": float(rewards.mean()), "tiers": tiers,
                  "groups_live": len(live), "groups": len(groups), "prompts": batch,
-                 "tests_or_better": sum(r["tier"] in ("tests", "proved") for r in results),
+                 "tests_or_better": sum(tiers.get(tier, 0) for tier in tests_or_better),
                  "proved": sum(r["tier"] == "proved" for r in results),
                  "mean_new_tokens": sum(len(r["tokens"]) for *_x, rows in groups for r in rows) / len(items)}
         # ---- learn: the clipped surrogate minus beta KL, over the live groups only

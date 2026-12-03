@@ -1,10 +1,13 @@
 """t/rl_grpo.py's loss on toy inputs (arXiv:2402.03300 eq. 3 and 4). Needs torch;
 skipped where it is not installed (run with ~/.venv-locallm/bin/python)."""
 
+import json
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -13,6 +16,39 @@ try:
     import rl_grpo
 except ImportError:                                               # pragma: no cover
     torch = None
+
+
+class Reporting(unittest.TestCase):
+    def test_log_counts_every_tier_at_or_above_tests(self):
+        from test_rl_reward import ENTRY
+        import rl_reward
+
+        checkpoint = mock.MagicMock()
+        checkpoint.load_checkpoint.return_value = (mock.MagicMock(), mock.MagicMock(), None)
+        checkpoint.sample_batch.return_value = [{"text": "reply", "tokens": [1]}] * 2
+        backend = mock.MagicMock()
+        # Both answers in each group earn the same reward, so the step only reports its samples.
+        backend.tensor.return_value.view.return_value[0].std.return_value = 0
+        modules = {"checkpoint": checkpoint, "torch": backend,
+                   "torch.nn": backend.nn, "torch.nn.functional": backend.nn.functional}
+        with mock.patch.dict(sys.modules, modules), tempfile.TemporaryDirectory() as tmp:
+            import rl_grpo as driver
+            root = Path(tmp)
+            ids = root / "ids.json"
+            ids.write_text("[1]")
+            results = [{"tier": tier, "reward": reward} for tier, reward in rl_reward.TIERS.items() for _ in range(2)]
+            with (mock.patch.object(driver, "torch", backend),
+                  mock.patch.object(driver.se, "pool", return_value={1: ENTRY}),
+                  mock.patch.object(rl_reward, "rl_prompt_ids", return_value=[1]),
+                  mock.patch.object(driver, "score", return_value=results),
+                  mock.patch.object(driver, "group_advantages", return_value=None),
+                  mock.patch.object(driver, "save_policy")):
+                driver.main(["--model", tmp, "--out", tmp, "--ids-file", str(ids), "--steps", "1",
+                             "--prompts-per-step", str(len(rl_reward.ORDER)), "--group", "2"])
+            stats = json.loads((root / "log.jsonl").read_text())
+        passing = sum(row["reward"] >= rl_reward.TIERS["tests"] for row in results)
+        self.assertEqual(stats["tests_or_better"], passing)
+        self.assertEqual(stats["proved"], 2)
 
 
 @unittest.skipIf(torch is None, "torch not installed")

@@ -190,14 +190,17 @@ def judge_all(task: dict, entry: dict, code: str | None, others: list[str], seed
     out = judge(task, entry, code, seed, n)
     if not out["passes"]:
         return out
+    agreeing = 1
     for k, other in enumerate(o for o in others if o != code):
         r = judge(task, entry, other, seed, n)
-        if (r.get("agreement") or {}).get("status") == "disagrees":
-            a = r["agreement"]
+        a = r.get("agreement") or {}
+        if a.get("status") == "disagrees":
             return dict(out, passes=False, why="the Python solutions read the question differently",
                         ambiguous={"args": a.get("args"), "another_solution_said": a.get("reference_said"),
                                    "solution": k + 1})
-    return dict(out, solutions_agreeing=1 + len([o for o in others if o != code]))
+        if a.get("status") == "agrees" and a.get("draws", 0) > 0:
+            agreeing += 1
+    return dict(out, solutions_agreeing=agreeing)
 
 
 def load_python(path: Path) -> dict[str, str]:

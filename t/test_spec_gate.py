@@ -8,6 +8,7 @@ rejected as "spec-not-agrees". This pins the contract in both directions.
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -32,6 +33,20 @@ def _clean_seven_sample(task):
         "task": task,
         "task_id": 123,
     }
+
+
+class AgreementCount(unittest.TestCase):
+    def test_only_solutions_compared_on_draws_count_as_agreeing(self):
+        results = [
+            {"passes": True, "agreement": {"status": "agrees", "draws": 50}},
+            {"passes": False, "why": "the Python does not load"},
+            {"passes": False, "agreement": {"status": "no valid draws", "draws": 0}},
+            {"passes": False, "agreement": {"status": "agrees", "draws": 1}},
+        ]
+        with patch.object(spec_gate, "judge", side_effect=results):
+            out = spec_gate.judge_all(TASK, {}, "first", ["second", "third", "fourth"])
+        self.assertTrue(out["passes"])
+        self.assertEqual(out["solutions_agreeing"], 2)
 
 
 class PromoteForLoopDatasetTest(unittest.TestCase):
