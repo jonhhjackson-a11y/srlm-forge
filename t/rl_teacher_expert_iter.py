@@ -200,6 +200,45 @@ def cmd_sample_spec(a) -> int:
     return 0
 
 
+def supplied_candidate(it: dict, gated: dict, key: str) -> tuple[dict, dict | None]:
+    """Reconstruct the prover input and check it against the current supplied header."""
+    stem = it["stem"]
+    row = gated.get(stem)
+    if row is None:
+        return {"stem": stem, "stage": "no-gate-row"}, None
+    original = json.loads(Path(row["task_file"]).read_text(encoding="utf-8"))
+    block = se.find_block(it["reply"])
+    if block is None:
+        return {"stem": stem, "stage": "no-block"}, None
+    block = with_t_header(block, original)
+    try:
+        task = surface.parse(block)
+    except Exception as e:                                   # noqa: BLE001
+        return {"stem": stem, "stage": "parse", "why": str(e)[:200]}, None
+    task = se.rename_task(task, f"{it['name']}__rlt{key[:10]}")
+    if spec_header(task) != spec_header(original):
+        return {"stem": stem, "stage": "spec-changed"}, None
+    try:
+        errs = se.fuzz_lower.check_wf(task)
+    except Exception as e:                                   # noqa: BLE001
+        errs = [f"check_wf raised {type(e).__name__}: {e}"[:200]]
+    if errs:
+        return {"stem": stem, "stage": "wf", "why": "; ".join(errs)[:300]}, None
+    return {"stem": stem, "stage": "task"}, task
+
+
+def supplied_key(it: dict) -> str:
+    return hashlib.sha256(f"specrl:{it['stem']}:{it['i']}:{it['reply']}".encode("utf-8")).hexdigest()
+
+
+def supplied_tier(stage: str, proof: str | None) -> str:
+    if stage in ("no-block", "parse", "spec-changed", "no-gate-row"):
+        return "none"
+    if stage == "wf":
+        return "parses"
+    return "proved" if proof == rl_reward.CLEAN else "typed"
+
+
 def cmd_score_spec(a) -> int:
     out = Path(a.out)
     gated = {}
@@ -207,7 +246,7 @@ def cmd_score_spec(a) -> int:
         if line.strip():
             row = json.loads(line)
             gated[row["stem"]] = row
-    cache = rl_reward.RewardCache(out / "rewards.jsonl")
+    cache = rl_reward.RewardCache(out / "rewards.jsonl", supplied=True)
     items = []
     for f in sorted((out / "samples").glob("*.jsonl")):
         for line in f.read_text(encoding="utf-8").splitlines():
@@ -216,51 +255,21 @@ def cmd_score_spec(a) -> int:
     fresh: dict[str, tuple[dict, dict | None]] = {}
     keys = []
     for it in items:
-        stem = it["stem"]
-        key = hashlib.sha256(f"specrl:{stem}:{it['i']}:{it['reply']}".encode("utf-8")).hexdigest()
+        key = supplied_key(it)
         keys.append(key)
-        if cache.get(key) is not None or key in fresh:
-            continue
-        row = gated.get(stem)
-        if row is None:
-            fresh[key] = ({"stem": stem, "stage": "no-gate-row"}, None)
-            continue
-        original = json.loads(Path(row["task_file"]).read_text(encoding="utf-8"))
-        block = se.find_block(it["reply"])
-        if block is None:
-            fresh[key] = ({"stem": stem, "stage": "no-block"}, None)
-            continue
-        block = with_t_header(block, original)
-        try:
-            task = surface.parse(block)
-        except Exception as e:                                   # noqa: BLE001
-            fresh[key] = ({"stem": stem, "stage": "parse", "why": str(e)[:200]}, None)
-            continue
-        task = se.rename_task(task, f"{it['name']}__rlt{key[:10]}")
-        if spec_header(task) != spec_header(original):
-            fresh[key] = ({"stem": stem, "stage": "spec-changed"}, None)
-            continue
-        try:
-            errs = se.fuzz_lower.check_wf(task)
-        except Exception as e:                                   # noqa: BLE001
-            errs = [f"check_wf raised {type(e).__name__}: {e}"[:200]]
-        if errs:
-            fresh[key] = ({"stem": stem, "stage": "wf", "why": "; ".join(errs)[:300]}, None)
-            continue
-        fresh[key] = ({"stem": stem, "stage": "task"}, task)
-    tasks = {t["name"]: t for (_s, t) in fresh.values() if t is not None}
+        if key not in fresh:
+            fresh[key] = supplied_candidate(it, gated, key)
+    proofs = {key: cache.supplied_proof(key, task) for key, (_sig, task) in fresh.items()}
+    tasks = {task["name"]: task for key, (_sig, task) in fresh.items() if task and proofs[key] is None}
     host = "local" if a.local else None
     cells = rl_reward.prove(tasks, jobs=a.jobs, host=host, batch="spec-teacher") if tasks else {}
-    for key, (sig, task) in fresh.items():
-        cache.put(key, sig, cells.get(task["name"]) if task is not None else None)
     tiers = {}
+    for key, (sig, task) in fresh.items():
+        proof = proofs[key] or (cells.get(task["name"]) if task else None)
+        cache.save_supplied(key, sig, task, proof)
     for key in keys:
         row = cache.get(key)
-        sig, proof = row["signals"], row["proof"]
-        stage = sig["stage"]
-        tier = ("none" if stage in ("no-block", "parse", "spec-changed", "no-gate-row")
-                else "parses" if stage == "wf"
-                else "proved" if proof == rl_reward.CLEAN else "typed")
+        tier = supplied_tier(row["signals"]["stage"], row["proof"])
         tiers[tier] = tiers.get(tier, 0) + 1
     print(json.dumps({"samples": len(items), "tiers": tiers}))
     return 0
@@ -365,7 +374,7 @@ def cmd_assemble(a) -> int:
         for s in sorted(rows, key=lambda r: r.get("i", 0)):
             key = rl_reward.answer_key(tid, s["reply"])
             row = cache.get(key)
-            if row is None:
+            if row is None or row.get("score_input") != rl_reward.score_input(pool[int(tid)], False):
                 continue
             t = rl_reward.tier(row["signals"], row["proof"])
             tier_counts[t] = tier_counts.get(t, 0) + 1
@@ -386,7 +395,7 @@ def cmd_assemble(a) -> int:
 
     # -- spec-only prompts: this file's own score-spec cache --
     sout = Path(a.spec_out)
-    scache = rl_reward.RewardCache(sout / "rewards.jsonl")
+    scache = rl_reward.RewardCache(sout / "rewards.jsonl", supplied=True)
     stier_counts: dict[str, int] = {}
     shortlist_spec: dict[str, tuple[dict, dict]] = {}
     n_spec_samples = n_spec_prompts = 0
@@ -405,15 +414,11 @@ def cmd_assemble(a) -> int:
             n_spec_samples += len(rows)
             winner = None
             for s in sorted(rows, key=lambda r: r.get("i", 0)):
-                key = hashlib.sha256(f"specrl:{stem}:{s['i']}:{s['reply']}".encode("utf-8")).hexdigest()
-                row = scache.get(key)
-                if row is None:
+                key = supplied_key(s)
+                if scache.get(key) is None:
                     continue
-                sig, proof = row["signals"], row["proof"]
-                stage = sig["stage"]
-                t = ("none" if stage in ("no-block", "parse", "spec-changed", "no-gate-row")
-                     else "parses" if stage == "wf"
-                     else "proved" if proof == rl_reward.CLEAN else "typed")
+                sig, task = supplied_candidate(s, gated_rows, key)
+                t = supplied_tier(sig["stage"], scache.supplied_proof(key, task))
                 stier_counts[t] = stier_counts.get(t, 0) + 1
                 if t == "proved" and winner is None:
                     winner = s

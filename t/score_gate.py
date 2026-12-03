@@ -55,10 +55,11 @@ def tag_answers(tag: str, ids: set[int], verdicts: dict, gate: dict) -> dict[int
                 bound = g.get("task_sha256") == spec_check.task_sha256(json.loads(path.read_text(encoding="utf-8")))
             except (OSError, ValueError, KeyError, TypeError):
                 bound = False
-            shown = bool(g.get("passes")) and bound             # a verdict for other task contents shows nothing
+            shown = (g.get("passes") is True and bound
+                     and spec_check.admission(g.get("agreement") or {}) is None)             # a verdict for other task contents shows nothing
             raw = verdicts.get(f"{tag}/{name}") or {}
             status = score_heldout.checked_spec(raw, path)
-            right = status == "agrees" and spec_check.pins_down(raw, score_levels.MIN_COMPLETENESS)
+            right = status == "agrees"
         out[tid] = {"proved": proved, "shown": shown, "right": right}
     return out
 

@@ -164,17 +164,17 @@ def answers(tags: list[str], ids: set[int], verdicts: dict, gate: dict | None = 
             _lvl, proved = score_levels.answer_level(t.get("overall"), cells.get(name), None)
             raw = verdicts.get(f"{tag}/{name}") or {}
             status = score_heldout.checked_spec(raw, path)
-            complete = spec_check.pins_down(raw, score_levels.MIN_COMPLETENESS)
             row = {"tag": tag, "tid": int(tid), "name": name, "path": str(path),
                    "tests pass": t.get("overall") == "pass", "proved": proved,
-                   "right": bool(proved) and status == "agrees" and complete}
+                   "right": bool(proved) and status == "agrees"}
             if gate is not None:
                 g = gate.get(f"{tag}/{name}") or {}
                 try:
                     bound = g.get("task_sha256") == spec_check.task_sha256(json.loads(path.read_text(encoding="utf-8")))
                 except (OSError, ValueError, KeyError, TypeError):
                     bound = False
-                row["shown by the gate"] = bool(proved) and bool(g.get("passes")) and bound
+                row["shown by the gate"] = bool(proved) and (g.get("passes") is True and bound
+                     and spec_check.admission(g.get("agreement") or {}) is None)
             out.append(row)
     return out
 

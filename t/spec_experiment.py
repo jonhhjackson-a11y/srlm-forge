@@ -1323,53 +1323,29 @@ def _count(body, key) -> int:
 
 # ----------------------------------------------------------------- tests --
 
-def _as_interp_value(kind: str, val):
-    """A parsed point's (kind, val) as the tuple-shaped value interp.py
-    itself uses: a plain seq is a tuple (unchanged since the v2 fix
-    below), and a seq-of-seq (SPEC.md "Nested sequences", pool v3:
-    mbpp_dfy.parse_assertion's nested_strings reading) is a tuple of
-    tuples, one per row -- interp.py's own nested-seq representation
-    (`_nested_seq_ladder`'s `rows: tuple`), not the plain list of lists
-    mbpp_dfy.parse_assertion hands back. int, bool and negative-int kinds
-    pass through unchanged."""
-    if kind == "seq-of-seq":
-        return tuple(tuple(row) for row in val)
-    if kind == "seq":
-        return tuple(val)
-    return val                  # a typed kind's value is read at the declared type already (expected_value)
-
-
 NESTED_SEQ = {"seq": "seq"}                     # surface.py's `seq<seq>` (SPEC.md "Nested sequences")
 
 
 def kind_fits(kind: str, val, ptype) -> bool:
-    """Whether a parsed test value may be bound to a parameter of the declared type.
+    """Whether a pool argument can be read at the parameter type."""
+    try:
+        argument_value(kind, val, ptype, {}, False)
+    except typed_values.Unreadable:
+        return False
+    return True
 
-    The value is read at the declared type, which is how MultiPL-E types a unit test's data
-    structure for a typed target: "from the type of the function signature" (arXiv:2208.08227,
-    III-C.2). So a list of lists is a value of `seq<seq>`, the type SPEC.md "Nested sequences"
-    gives it, and an empty list is a value of either sequence type.
 
-    Until 2026-10-01 the rule was name equality plus one exception: a nested value was accepted
-    only under a parameter declared plain `seq` (pool v3, 2026-09-11, written when a type name
-    carried no depth). A task that declared the parameter `seq<seq>` was refused with verdict
-    `type`, and one that declared it `seq` cannot look inside a row (check_wf: "len of a
-    non-seq"), so a problem that passes a nested list and needs its rows had no passing answer.
-    39 answers in 19 answer sets were refused that way. The `seq` reading stays accepted: such
-    a task treats each row as an opaque element, and answers already admitted rely on it."""
-    if kind == ptype:
-        return True
-    if kind == "seq-of-seq":
-        return ptype == "seq" or ptype == NESTED_SEQ
-    if kind == "seq" and ptype == NESTED_SEQ:
-        return len(val) == 0
-    return False
+def argument_value(kind, value, ty, datatypes, character):
+    if character and kind == "int" and ty == "seq" and isinstance(value, int):
+        value = [value]
+    if kind == "seq-of-seq" and ty == "seq":
+        # A plain sequence parameter can carry opaque rows for length and indexing.
+        ty = NESTED_SEQ
+    return typed_values.read_at(value, ty, datatypes)
 
 
 def bind_point(task: dict, point: dict) -> tuple[dict | None, dict | None]:
-    """(the point's arguments bound to the task's parameters, None), or (None, the refusal).
-    The one place a test value is read at a declared type: run_point and the test-based
-    specification scores (t/spec_quality.py) both go through it."""
+    """Bind each argument and check the expected result against the task signature."""
     params = task["params"]
     args = point["args"]
     if len(args) != len(params):
@@ -1377,27 +1353,25 @@ def bind_point(task: dict, point: dict) -> tuple[dict | None, dict | None]:
     env = {}
     dts = typed_values.datatypes_of(task)
     for i, (p, (kind, val)) in enumerate(zip(params, args)):
-        if typed_values.is_typed(kind):
-            # a value the reader kept as its literal is read at the declared type, or refused
-            try:
-                env[p["name"]] = typed_values.read_at(val, p["type"], dts)
-            except typed_values.Unreadable as why:
-                return None, {"verdict": "type", "why": f"{p['name']} is {_type_words(p['type'])}, test passes "
-                                                        f"{typed_values.words(typed_values.type_of_kind(kind))} ({why})"}
-            continue
-        if kind == "int" and p["type"] == "seq" and i in point.get("char_args", ()):
-            kind, val = "seq", [val]            # a one-character string, where the task declares a string
-        if not kind_fits(kind, val, p["type"]):
-            return None, {"verdict": "type", "why": f"{p['name']} is {p['type']}, test passes {kind}"}
-        env[p["name"]] = _as_interp_value(kind, val)
-    ekind, eval_ = point["expected"]
-    if typed_values.is_typed(ekind):
-        ty = task["returns"][0].get("type")
+        ty = p["type"]
         try:
-            typed_values.read_at(eval_, ty, dts)
+            env[p["name"]] = argument_value(kind, val, ty, dts, i in point.get("char_args", ()))
         except typed_values.Unreadable as why:
-            return None, {"verdict": "type", "why": f"the result is {_type_words(ty)}, the test expects "
-                                                    f"{typed_values.words(typed_values.type_of_kind(ekind))} ({why})"}
+            detail = f"{p['name']} is {ty}, test passes {kind}"
+            if typed_values.is_typed(kind):
+                label = typed_values.words(typed_values.type_of_kind(kind))
+                detail = f"{p['name']} is {_type_words(ty)}, test passes {label} ({why})"
+            return None, {"verdict": "type", "reason": "input has no t value", "why": detail}
+    try:
+        expected_value(task, point)
+    except typed_values.Unreadable as why:
+        ty = _type_words(task["returns"][0]["type"])
+        kind = point["expected"][0]
+        detail = f"the result is {ty}: {why}"
+        if typed_values.is_typed(kind):
+            label = typed_values.words(typed_values.type_of_kind(kind))
+            detail = f"the result is {ty}, the test expects {label} ({why})"
+        return None, {"verdict": "type", "reason": "reference result has no t value", "why": detail}
     return env, None
 
 
@@ -1409,19 +1383,22 @@ def _type_words(ty) -> str:
 
 
 def expected_value(task: dict, point: dict):
-    """(kind, value) of the point's expected result, read at the type the task returns. A typed kind's value is
-    the interpreter's value already (bind_point has checked that it reads)."""
-    ekind, eval_ = point["expected"]
-    if typed_values.is_typed(ekind):
-        return ekind, typed_values.read_at(eval_, task["returns"][0].get("type"), typed_values.datatypes_of(task))
-    if ekind == "int" and point.get("char_expected") and task["returns"][0].get("type") == "seq":
-        ekind, eval_ = "seq", [eval_]           # the expected string is one character long
-    return ekind, eval_
+    """Read the test's expected result with the task's declared return type."""
+    kind, value = point["expected"]
+    ty = task["returns"][0]["type"]
+    if kind == "int" and point.get("char_expected") and ty == "seq" and isinstance(value, int):
+        value = [value]
+    return result_value(task, value)
 
 
-def run_point(task: dict, point: dict) -> dict:
-    """One assertion against the task: {"verdict": pass|fail|requires-excluded|
-    undefined|budget|arity|type, ...}. Arguments map positionally."""
+def result_value(task, value, *, runtime=False):
+    """Read a reference literal or an interpreter result at the same declared return type."""
+    read = typed_values.runtime_value if runtime else typed_values.read_at
+    return read(value, task["returns"][0]["type"], typed_values.datatypes_of(task))
+
+
+def evaluate_point(task: dict, point: dict) -> dict:
+    """Compare one assertion and retain interpreter values for callers that inspect the result."""
     env, refusal = bind_point(task, point)
     if refusal is not None:
         return refusal
@@ -1444,25 +1421,28 @@ def run_point(task: dict, point: dict) -> dict:
         # a pair and crashed the whole stage; a crash on one candidate is that
         # candidate failing, recorded with the interpreter's message
         return {"verdict": "crash", "why": f"{type(c).__name__}: {c}"[:120]}
-    ekind, eval_ = expected_value(task, point)
+    expected = expected_value(task, point)
     if got is None:
         return {"verdict": "undefined", "why": "no path assigned the return"}
-    # interp represents a seq value as a tuple, and a nested seq as a
-    # tuple of tuples (env setup above does the same on the way in);
-    # mbpp_dfy.parse_assertion's expected value is a plain list (or list
-    # of lists), so a seq/seq-of-seq comparison needs the same
-    # normalization the arguments already get, or a correct answer
-    # compares unequal to itself (tuple != list) and every such point
-    # misreports "fail". Unreachable under the v1 pool, which never
-    # admits a seq expected value; live once --pool v2 (seq) or --pool v3
-    # (seq-of-seq, added 2026-09-11) does.
-    eval_cmp = _as_interp_value(ekind, eval_)
-    if typed_values.is_typed(ekind):
-        # the tags reach every depth: a bool is never an int, a pair never a seq (interp._tv)
-        ok = interp._tv(got) == interp._tv(eval_cmp)
-        return {"verdict": "pass" if ok else "fail", "got": interp._j(got), "expected": interp._j(eval_cmp)}
-    ok = (isinstance(got, bool) == (ekind == "bool")) and got == eval_cmp
-    return {"verdict": "pass" if ok else "fail", "got": interp._j(got), "expected": eval_}
+    try:
+        result = result_value(task, got, runtime=True)
+    except typed_values.Unreadable as why:
+        return {"verdict": "type", "reason": "candidate result has no t value", "why": str(why)}
+    ok = typed_values.same_value(result, expected)
+    return {"verdict": "pass" if ok else "fail", "got": got, "expected": expected}
+
+
+def run_point(task: dict, point: dict) -> dict:
+    """Report the typed comparison using the grading file's JSON representation."""
+    result = evaluate_point(task, point)
+    result.pop("reason", None)
+    if "got" in result:
+        result["got"] = interp._j(result["got"])
+        kind, expected = point["expected"]
+        if typed_values.is_typed(kind) or point.get("char_expected"):
+            expected = interp._j(result["expected"])
+        result["expected"] = expected
+    return result
 
 
 def cmd_tests(args) -> int:

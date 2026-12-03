@@ -31,11 +31,7 @@ def digest(path):
 
 
 def confirmed_specification(verdict):
-    larger = verdict.get('larger') or {}
-    return (spec_check.complete(verdict, .6) is True
-            and larger.get('status') == 'agrees'
-            and larger.get('draws', 0) >= spec_check.MIN_LARGER
-            and spec_check.complete(larger, .6) is True)
+    return spec_check.admission(verdict, require_larger=True) is None
 
 
 def integrity_findings(cells):

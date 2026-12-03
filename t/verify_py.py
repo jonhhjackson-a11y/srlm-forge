@@ -70,6 +70,7 @@ import score_levels                                             # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 import spec_first                                               # noqa: E402
 import spec_first_rows                                          # noqa: E402
+import spec_gate                                                # noqa: E402
 import surface                                                  # noqa: E402
 import to_python                                                # noqa: E402
 import typed_values                                             # noqa: E402
@@ -421,8 +422,8 @@ def _refuse(out: dict, route: str, source: str, stage: str, reason: str, **detai
 
 def _held(v: dict) -> dict:
     """What spec_gate.judge found when it held a specification against the function, for the record."""
-    return {"passes": v.get("passes"), "why": v.get("why"), "agreement": v.get("agreement"),
-            **({"larger": v["larger"]} if "larger" in v else {})}
+    return spec_gate.export_result({"passes": v.get("passes"), "why": v.get("why"), "agreement": v.get("agreement"),
+                                    **({"larger": v["larger"]} if "larger" in v else {})})
 
 
 def _ensures(spec: dict) -> str:
@@ -439,8 +440,7 @@ def _false_at(spec: dict, entry: dict) -> str | None:
             env, refusal = se.bind_point(spec, point)
             if refusal is not None:
                 return None
-            kind, value = se.expected_value(spec, point)
-            env[ret] = se._as_interp_value(kind, value)
+            env[ret] = se.expected_value(spec, point)
             st = interp.St()
             try:
                 if not all(interp.ev(c, env, funs, st) for c in spec.get("requires", [])):
@@ -466,7 +466,8 @@ def _shown(text: str, task: dict, row: dict, proved: int, stage: dict, same: dic
             "specification": [l.strip() for l in text.splitlines() if l.strip().startswith(("requires ", "ensures "))],
             "behind the specification": {"tests passed": len(entry["points"]), "agrees with the Python on": a.get("draws"),
                                          "drawn inputs outside its requires": a.get("outside_requires", 0),
-                                         "mutated outputs rejected": a.get("completeness")},
+                                         "mutated outputs rejected": a.get("completeness"),
+                                         "cross outputs rejected": a.get("cross_completeness")},
             "specification calls": stage.get("specification calls", []),
             "same as yours on": same["inputs"], "probes": same["probes"], "seeding": same.get("seeding", {}), "python": gate.python_of(task, entry, compare=verify_probes.ordinary)}
 
@@ -517,7 +518,7 @@ def _by_answers(out: dict, entry: dict, function: dict, student, answers: int, m
         if not v["passes"]:
             a = v.get("agreement") or {}
             if a.get("status") == "disagrees" and a.get("args") is not None:
-                call = f"{fn}({', '.join(json.dumps(x) for x in a['args'])}) == {json.dumps(a.get('reference_said'))}"
+                call = f"{fn}({', '.join(map(_shown_literal, a['args']))}) == {_shown_literal(a.get('reference_said'))}"
                 _refuse(out, "answers", label, "specification check",
                         f"{_ensures(c['task'])} is false at your function's own answer `{call}`", at=call, **_held(v))
             else:
@@ -631,7 +632,7 @@ def _by_specification(out: dict, entry: dict, function: dict, student, specs: in
             continue
         a = v.get("agreement") or {}
         if a.get("status") == "disagrees" and a.get("args") is not None:
-            call = f"{fn}({', '.join(json.dumps(x) for x in a['args'])}) == {json.dumps(a.get('reference_said'))}"
+            call = f"{fn}({', '.join(map(_shown_literal, a['args']))}) == {_shown_literal(a.get('reference_said'))}"
             false_at.append(call)
             _refuse(out, "specification", k["source"], "specification check",
                     f"{_ensures(k['task'])} is false at your function's own answer `{call}`", at=call, **_held(v))
@@ -688,15 +689,14 @@ def render(r: dict, drawn: bool = False) -> str:
         lines.append("NO MATCH SHOWN: " + r["why"] + ".")
     else:
         b = s["behind the specification"]
-        rejected = (f"{100 * b['mutated outputs rejected']:.0f}%" if isinstance(b["mutated outputs rejected"], (int, float))
-                    else "every judged one")
+        mutants = spec_gate.mutant_report(b.get("mutated outputs rejected"), b.get("cross outputs rejected"))
         outside = b.get("drawn inputs outside its requires") or 0
         lines += ["MATCH: " + _match_verdict(r["fn"], s["proved by"], s["same as yours on"]),
                   f"Provers that proved the t program: {', '.join(s['provers'])}."
                   + (f" Undecided: {', '.join(s['undecided'])}." if s["undecided"] else ""),
                   f"The sandbox comparison includes {b['tests passed']} example(s).",
                   f"Its specification holds at your function's answers on {b['agrees with the Python on']} drawn inputs and "
-                  f"rejects {rejected} of the wrong outputs tried."
+                  f"{mutants}."
                   + (f" Its `requires` leaves out {outside} of the inputs drawn that your function answers." if outside else "")]
         lines += [x for x in [proof_kind.said(s["program"], "verify")] if x]
         lines += ["", s["program"].rstrip(), "",

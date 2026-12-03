@@ -54,6 +54,9 @@ such draw, the rate per draw, pass@k (human-eval's unbiased estimate
 https://github.com/openai/human-eval), and the problems whose rate lies in the design's
 difficulty band (0, 1/4]. Draws that pass their examples and disagree with the
 specification are counted: they are the negatives t/NEGATIVES-2026-09-25.md lacked.
+Among example-passing answers, spec_agrees counts admitted comparisons and
+examples_pass_spec_disagrees counts counterexamples. The greedy report calls the
+remainder spec_unchecked. The sampled draw counts give the same remainder by subtraction.
 
 The held-out evaluation problems are never asked: an id in the split's
 eval_ids is refused by name.
@@ -191,10 +194,25 @@ def spec_agreement(program: str | None, entry: dict, n: int = 200, seed: int = 0
     except Exception as e:                                        # noqa: BLE001
         return {"status": "parse", "why": str(e)[:120]}
     try:
-        r = spec_check.check_task(task, entry, n, random.Random(seed))
+        r = spec_check.comparison(task, entry, n, random.Random(seed))
     except Exception as e:                                        # noqa: BLE001
         return {"status": f"check failed: {type(e).__name__}"}
-    return {k: _jsonable(v) for k, v in r.items()}
+    return {**{k: _jsonable(v) for k, v in r.items()}, "admitted": spec_check.admission(r) is None}
+
+
+SPEC_BUCKETS = ("spec_agrees", "examples_pass_spec_disagrees", "spec_unchecked")
+
+
+def tally_spec(counts: Counter, examples_pass: bool, spec: dict) -> None:
+    """Assign each example-passing answer to one specification outcome."""
+    if spec.get("status") == "disagrees":
+        bucket = "examples_pass_spec_disagrees"
+    elif spec.get("status") == "agrees" and spec.get("admitted") is True:
+        bucket = "spec_agrees"
+    else:
+        bucket = "spec_unchecked"
+    for key in SPEC_BUCKETS:
+        counts[key] += examples_pass and bucket == key
 
 
 COUNTED = ("parses", "well_formed", "examples_all_pass", "got_failing_verdict", "acted_on_failure",
@@ -369,9 +387,7 @@ def main(argv=None) -> int:
                 counts["well_formed"] += judged["well_formed"]
                 counts["examples_all_pass"] += judged["examples_all_pass"]
                 counts["tests"] += tier in rl_reward.ORDER[3:]
-                counts["spec_agrees"] += judged["examples_all_pass"] and spec.get("status") == "agrees"
-                counts["examples_pass_spec_disagrees"] += (judged["examples_all_pass"]
-                                                           and spec.get("status") == "disagrees")
+                tally_spec(counts, judged["examples_all_pass"], spec)
                 counts["used_tool"] += got["tool_calls"] > 0
                 rows_file.write(json.dumps({"set": "dev-sampled", "task_id": tid, "draw": i, "tier": tier,
                                             "verdict": judged["verdict"], "spec": spec,
@@ -414,9 +430,7 @@ def main(argv=None) -> int:
             # beside "pass all examples" (spec_agreement above): the honest dev number is
             # an answer that passes the shown examples AND agrees on the draws
             spec = spec_agreement(got["program"], entry, seed=tid)
-            counts["spec_agrees"] += judged["examples_all_pass"] and spec.get("status") == "agrees"
-            counts["examples_pass_spec_disagrees"] += judged["examples_all_pass"] and spec.get("status") == "disagrees"
-            counts["spec_unchecked"] += judged["examples_all_pass"] and spec.get("status") not in ("agrees", "disagrees")
+            tally_spec(counts, judged["examples_all_pass"], spec)
             rows_file.write(json.dumps({"set": "dev", "task_id": tid, "tier": tier, "stage": sig.get("stage"),
                                         "tests": sig.get("tests"), "verdict": judged["verdict"], "spec": spec,
                                         **{k: judged[k] for k in COUNTED}, **{k: got[k] for k in ROW_KEYS}}) + "\n")

@@ -50,6 +50,7 @@ sys.path.insert(0, str(HERE))
 import heldout_audit                                            # noqa: E402
 import interp                                                   # noqa: E402
 import spec_experiment as se                                    # noqa: E402
+import typed_values
 import surface                                                  # noqa: E402
 
 INPUTS = 120                  # inputs of the document's own domain its requires admits, at most
@@ -59,7 +60,7 @@ NEAR = 0.10                   # differing on fewer than this share is the same f
 SOURCES = ("https://ar5iv.labs.arxiv.org/html/2305.01210", "https://arxiv.org/html/2602.12413v1",
            "https://arxiv.org/abs/2311.04850")
 _STEM = re.compile(r"vericoding_([A-Za-z]{2}\d{4})")
-_SILENT = (interp.Undef, interp.Budget, RecursionError, ZeroDivisionError, TypeError, ValueError, KeyError,
+_SILENT = (typed_values.Unreadable, interp.Undef, interp.Budget, RecursionError, ZeroDivisionError, TypeError, ValueError, KeyError,
            IndexError, AttributeError, OverflowError)
 
 
@@ -94,7 +95,7 @@ def run(task: dict, values: list):
         ret = task["returns"][0]["name"]
         env2[ret] = None
         interp.exec_body(task["body"], env2, funs, st)
-        return env2[ret]
+        return se.result_value(task, env2[ret], runtime=True)
     except _SILENT:
         return None
 
@@ -123,8 +124,12 @@ def compare(reference_inputs: list[tuple[list, object]], program: dict) -> tuple
         got = run(program, values)
         if got is None:
             continue
+        try:
+            expected = se.result_value(program, want, runtime=True)
+        except typed_values.Unreadable:
+            continue
         both += 1
-        agree += int(got == want and isinstance(got, bool) == isinstance(want, bool))
+        agree += int(typed_values.same_value(got, expected))
     return both, agree
 
 

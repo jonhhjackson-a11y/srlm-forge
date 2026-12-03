@@ -158,7 +158,7 @@ def build(args) -> tuple[list[dict], dict]:
     for task_id, rows in positives.items():
         for pos in rows:
             for key, verdict in spec_rows_for(results, task_id, pos["task_sha256"]).items():
-                if verdict.get("status") == "disagrees":
+                if verdict.get("status") == "disagrees" and verdict.get("reference_tests") == "pass":
                     raise SystemExit(f"{pos['pool_file']}:{pos['line']}: the positive for task_id {task_id} is the "
                                      f"program {key} records as DISAGREEING with the problem; the pool file and "
                                      f"{disagree_path.name} contradict each other")
@@ -171,6 +171,8 @@ def build(args) -> tuple[list[dict], dict]:
     for key in sorted(results):
         verdict = results[key]
         if not isinstance(verdict, dict) or verdict.get("status") != "disagrees":
+            continue
+        if verdict.get("reference_tests") != "pass":
             continue
         counts["disagreeing"] += 1
         tag, _, neg_name = key.partition("/")
@@ -211,7 +213,7 @@ def build(args) -> tuple[list[dict], dict]:
         emitted = 0
         for pos in candidates:
             agreeing = {k: v for k, v in spec_rows_for(results, task_id, pos["task_sha256"]).items()
-                        if v.get("status") == "agrees" and type(v.get("draws")) is int and v["draws"] > 0
+                        if spec_check.admission(v) is None
                         and v.get("pool") == pool_name}
             if not agreeing:
                 refused["positive-not-spec-checked"].append(

@@ -49,7 +49,7 @@ def judge(item: tuple[str, str, str]) -> dict:
         return {"task_id": tid, "source": source, "status": f"unparsable: {type(e).__name__}", "reference": False}
     seed = int(hashlib.sha256(f"{tid}/{source}".encode()).hexdigest()[:8], 16)
     try:
-        r = spec_check.check_task(task, entry, N, random.Random(seed))
+        r = spec_check.comparison(task, entry, N, random.Random(seed))
     except Exception as e:                                      # noqa: BLE001
         r = {"status": f"check raised: {type(e).__name__}"}
     return {"task_id": tid, "source": source, "status": r.get("status"), "draws": r.get("draws"),

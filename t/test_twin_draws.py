@@ -159,34 +159,30 @@ class TwinRuleTests(unittest.TestCase):
 
 
 class ReadingTests(unittest.TestCase):
-    """A reference's answer read as a value of the program's own type (the pool's own reading of an
-    assertion's literal, plus the leniencies Python's == grants); no reading drops the draw."""
+    """An oracle answer is read at the declared return type."""
 
-    def read(self, answer, like):
-        return twin_draws.read_answer(twin_draws.answer_form(answer), like)
+    def read(self, answer, ty):
+        return twin_draws.read_answer(twin_draws.answer_form(answer), {"returns": [{"type": ty}]})
 
     def test_a_string_reads_by_the_programs_type(self):
-        self.assertEqual(self.read("a", 97), 97)                 # a t character where the program returns an int
-        self.assertEqual(self.read("a", (97,)), (97,))           # a one-character string where it returns a seq
-        self.assertEqual(self.read("", ()), ())
-        self.assertEqual(self.read(["a", "b"], (97, 98)), (97, 98))
-        self.assertEqual(self.read(["a", "bc"], ((97,), (98, 99))), ((97,), (98, 99)))
-        self.assertEqual(self.read(["a", "b"], ((97,), (98,))), ((97,), (98,)))
-        self.assertIsNone(self.read("ab", 97))
-        self.assertIsNone(self.read("ab", ((97, 98),)))
+        nested = {"seq": "seq"}
+        self.assertEqual(self.read("a", "int"), 97)
+        self.assertEqual(self.read("a", "seq"), (97,))
+        self.assertEqual(self.read("", "seq"), ())
+        self.assertEqual(self.read(["a", "b"], "seq"), (97, 98))
+        self.assertEqual(self.read(["a", "bc"], nested), ((97,), (98, 99)))
+        self.assertIsNone(self.read("ab", "int"))
+        self.assertIsNone(self.read("ab", nested))
 
-    def test_python_equality_leniencies_and_answers_with_no_reading(self):
-        self.assertEqual(self.read(True, 1), 1)
-        self.assertIs(self.read(1, True), True)
-        self.assertIsNone(self.read(2, True))
-        self.assertEqual(self.read(20.0, 20), 20)
-        self.assertIsNone(self.read(2.5, 2))
-        self.assertIsNone(self.read(float("nan"), 2))
-        self.assertIsNone(self.read(None, 0))
-        self.assertIsNone(self.read([1, 2], 5))
-        self.assertIsNone(self.read({1: 2}, (1,)))
-        self.assertIsNone(self.read([[1]], (1,)))                # a nested answer where the program returns a flat seq
-        self.assertEqual(self.read([[1], []], ()), ((1,), ()))   # the program's empty seq says nothing of depth
+    def test_an_answer_without_a_declared_reading_drops_the_draw(self):
+        self.assertIsNone(self.read(True, "int"))
+        self.assertIsNone(self.read(1, "bool"))
+        self.assertEqual(self.read(20.0, "int"), 20)
+        for bad in (2.5, float("nan"), None, [1, 2]):
+            self.assertIsNone(self.read(bad, "int"))
+        self.assertIsNone(self.read({1: 2}, "seq"))
+        self.assertIsNone(self.read([[1]], "seq"))
+        self.assertEqual(self.read([[1], []], {"seq": "seq"}), ((1,), ()))
 
     def test_a_code_point_the_reference_cannot_be_handed_drops_the_draw(self):
         self.assertTrue(twin_draws.faithful([97, 98], ("str",)))

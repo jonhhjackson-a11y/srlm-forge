@@ -276,7 +276,8 @@ def answer(entry: dict, student, python, prompt_version: str = "s2", answers: in
                     "specification": [l.strip() for l in c["text"].splitlines() if l.strip().startswith(("requires ", "ensures "))],
                     "behind the specification": {"tests passed": len(entry["points"]), "agrees with the Python on": a.get("draws"),
                                                  "drawn inputs outside its requires": a.get("outside_requires", 0),
-                                                 "mutated outputs rejected": a.get("completeness")}}
+                                                 "mutated outputs rejected": a.get("completeness"),
+                                         "cross outputs rejected": a.get("cross_completeness")}}
     out["shown"] = best
     if best is None:
         out["why"] = "no prover proved an answer whose specification was supported"
@@ -301,9 +302,8 @@ def render(r: dict) -> str:
         lines += [f"SHOWN: proved by {s['proved by']} of 7 provers ({', '.join(s['provers'])}); none refutes it."
                   + (f" Undecided: {', '.join(s['undecided'])}." if s["undecided"] else ""),
                   f"Its specification passes the question's {b['tests passed']} test(s), holds at an independently written "
-                  f"Python solution's answer on {b['agrees with the Python on']} drawn inputs, and rejects "
-                  + (f"{100 * b['mutated outputs rejected']:.0f}%" if isinstance(b["mutated outputs rejected"], (int, float)) else "every judged one")
-                  + " of the wrong outputs tried."]
+                  f"Python solution's answer on {b['agrees with the Python on']} drawn inputs, and "
+                  + spec_gate.mutant_report(b.get("mutated outputs rejected"), b.get("cross outputs rejected")) + "."]
         lines += [x for x in [proof_kind.said(s["program"], "ask")] if x] + ["", s["program"].rstrip()]
         py = s.get("python") or {}
         if py.get("source"):

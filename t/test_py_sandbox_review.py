@@ -4,6 +4,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
+import py_sandbox
+
+pytestmark = pytest.mark.skipif(not py_sandbox.available(), reason="requires the Python sandbox")
 
 # Seven findings of the GPT-6 Astra review of 2026-10-13 on the Python sandbox, each reproduced before its fix: a solution cannot replace the assertions, cancel its deadline, forge a pass on stdout, exhaust the supervisor's memory with output, or lose a non-string mapping key silently; an application TimeoutError is not the sandbox's deadline; a large completed result is not a timeout.
 

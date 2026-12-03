@@ -34,23 +34,19 @@ def test_stale_kernel_verdict_does_not_certify_replaced_task():
 def test_nested_reference_mutation_does_not_change_program_input():
     from unittest.mock import patch
     import relabel
+    import surface
 
-    def reference(a):
-        a[0][0] *= 2
-        return a[0][0]
-
-    # Interpreter boundary for a correct, nonmutating program returning 2 * a[0][0].
-    def run_point(_task, point):
-        got = 2 * point['args'][0][1][0][0]
-        return {'verdict': 'pass' if got == point['expected'][1] else 'fail', 'got': got}
-
-    entry = {'rec': {}, 'fn': 'double_first', 'points': [
-        {'args': [('seq-of-seq', [[1]])], 'expected': ('int', 2)}]}
-    with patch.object(relabel.spec_check, 'reference', return_value=reference), \
-         patch.object(relabel.spec_check, 'draw', side_effect=lambda *_: [[1]]), \
-         patch.object(relabel.se, 'run_point', side_effect=run_point):
-        result = relabel.execute_against_reference({}, entry, 1001, 1, 1, 'sha')
-    assert result['status'] == 'exec-ok', result
+    task = surface.parse("t 1\ntask double_first(a: seq<seq>) returns (r: int)\n"
+                         " requires len(a) > 0 and len(a[0]) > 0\n{ r := 2 * a[0][0]; }\n")
+    source = "def double_first(a):\n a[0][0] *= 2\n return a[0][0]"
+    entry = {"rec": {"code": source}, "fn": "double_first",
+             "points": [{"args": [("seq-of-seq", [[1]])], "expected": ("int", 2)}]}
+    drawn = [[1]]
+    with patch.object(relabel.spec_check, "draw", return_value=drawn):
+        result = relabel.execute_against_reference(task, entry, 1001, 1, 1, "sha")
+    assert result["status"] == "exec-ok", result
+    assert result["executed"] == 1
+    assert drawn == [[1]]
 
 
 def test_same_tag_with_different_task_payloads_is_refused():

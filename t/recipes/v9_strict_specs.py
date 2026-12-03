@@ -6,9 +6,8 @@ outputs at 100 draws (spec_first.reference_keeps). v8 then fitted the tests: on 
 three-test gate's precision fell from 0.785 to 0.515 (t/PREDICT-2026-10-21-v8-spec-rows.md). The literature names
 this specification hacking and the remedy that worked was removing the weak specifications from the task set
 (arXiv:2605.30914: verified pass rate 9.7% to 31.1% after filtering underspecified tasks); curated rows moved 4B
-models where more rows did not (arXiv:2603.15510). This re-runs t/spec_check.check_task on every kept candidate at
-1000 draws and keeps only those that agree, with at least MIN_DRAWS agreeing draws, and reject at least `floor` of
-BOTH mutant families (spec_check.complete with the strict floor; a candidate with no judged mutant is dropped).
+models where more rows did not (arXiv:2603.15510). This checks each candidate on 1000 draws and applies spec_check.admission
+at the requested mutant rejection floor.
 The output has the kept file's shape, so t/recipes/v8_spec_rows.py builds the rows from it unchanged.
 Every candidate must first pass the engine's static contract and exact printer/parser checks. The existing
 checked v0-to-v1 header promotion is allowed; no clause or expression is rewritten to make a candidate pass.
@@ -36,15 +35,12 @@ import spec_check                                               # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 from spec_contract import checked_contract
 
-MIN_DRAWS = 10
 _POOL: dict[int, dict] = {}
 
 
 def strict_keeps(r: dict, floor: float) -> bool:
-    """Agrees on at least MIN_DRAWS draws and rejects at least `floor` of every judged mutant family."""
-    if r.get("status") != "agrees" or (r.get("draws", 0) or 0) < MIN_DRAWS:
-        return False
-    return spec_check.complete(r, floor) is True
+    """Apply the comparison gate at the requested mutant rejection floor."""
+    return spec_check.admission(r, floor) is None
 
 
 def _check(job: tuple) -> tuple:
@@ -56,14 +52,10 @@ def _check(job: tuple) -> tuple:
                             "static_refusal": str(error)}
     rnd = random.Random(seed)
     try:
-        r = spec_check.check_task(task, _POOL[tid], draws, rnd)
+        r = spec_check.comparison(task, _POOL[tid], draws, rnd)
     except Exception as e:                                      # noqa: BLE001
         r = {"status": f"check raised: {type(e).__name__}"}
-    keep = ("status", "draws", "completeness", "cross_completeness", "mutants_rejected", "mutants_accepted",
-            "cross_rejected", "cross_accepted", "skipped", "args", "reference_said", "ensures", "also_accepts",
-            "weak_witness", "cross_witness")
-    return tid, index, {**{k: r.get(k) for k in keep if k in r},
-                        "static_contract_checked": True, "header_promoted": promoted}
+    return tid, index, dict(r, static_contract_checked=True, header_promoted=promoted)
 
 
 def main(argv=None) -> int:

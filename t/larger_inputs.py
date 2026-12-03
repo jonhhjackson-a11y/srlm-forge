@@ -48,27 +48,28 @@ def _one(job: tuple[str, str, int, int, str]) -> tuple[str, dict | None]:
 
 
 def add(verdicts: dict, tags: list[str] | None, pool: str, jobs: int = 4, root: Path | None = None) -> tuple[dict, dict]:
-    """(the verdicts with "larger" added where it could be measured, counts)."""
+    """Probe tasks without a larger result and count saved and fresh measurements over all selected agreeing verdicts."""
     root = root or HERE / "out" / "spec-experiment"
+    selected = {key: v for key, v in verdicts.items() if isinstance(v, dict) and v.get("status") == "agrees"
+                and (not tags or key.partition("/")[0] in tags)}
     todo = []
-    for key, v in verdicts.items():
-        tag, _, name = key.partition("/")
-        if not isinstance(v, dict) or v.get("status") != "agrees" or "larger" in v or (tags and tag not in tags):
+    for key, v in selected.items():
+        if "larger" in v:
             continue
+        tag, _, name = key.partition("/")
         path = root / se.model_tag(tag) / "tasks" / f"{name}.json"
         if path.exists() and v.get("task_id") is not None:
             todo.append((key, str(path), int(v["task_id"]), v.get("seed", 1), v.get("pool") or pool))
     out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in verdicts.items()}
-    counts = {"agreeing verdicts": sum(1 for v in verdicts.values() if isinstance(v, dict) and v.get("status") == "agrees"),
-              "measured": 0, "do not stand on larger inputs": 0, "not measured": 0}
     with ProcessPoolExecutor(max_workers=max(1, jobs)) as ex:
         for key, larger in ex.map(_one, todo, chunksize=4):
-            if larger is None:
-                counts["not measured"] += 1
-                continue
-            out[key]["larger"] = larger
-            counts["measured"] += 1
-            counts["do not stand on larger inputs"] += spec_check.larger_reason(larger, ordinary=verdicts[key]) is not None
+            if larger is not None:
+                out[key]["larger"] = larger
+    counts = {"agreeing verdicts": len(selected), "measured": 0, "do not stand on larger inputs": 0, "not measured": 0}
+    for key, ordinary in selected.items():
+        supported, _ = spec_check.larger_assessment(out[key].get("larger"), ordinary=ordinary)
+        counts["not measured" if supported is None else "measured"] += 1
+        counts["do not stand on larger inputs"] += supported is False
     return out, counts
 
 

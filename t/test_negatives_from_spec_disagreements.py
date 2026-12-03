@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import loop_filter                                              # noqa: E402
 import negatives_from_spec_disagreements as neg                 # noqa: E402
+from test_reward_evidence import checked
 import spec_check                                               # noqa: E402
 import surface                                                  # noqa: E402
 
@@ -55,7 +56,7 @@ LONELY_NEGATIVE = program(f"mbpp_{LONELY_ID}__triple", "4 * n")
 
 
 def verdict(task_id: int, text: str, status: str, pool: str = "v5") -> dict:
-    return {"status": status, "task_id": task_id, "task_sha256": sha(text), "pool": pool, "draws": 100,
+    return {**checked(), "status": status, "task_id": task_id, "task_sha256": sha(text), "pool": pool, "draws": 100,
             "seed": 1, "attempts": 100, "args": [3], "reference_said": 6, "ensures": 7}
 
 

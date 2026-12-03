@@ -44,9 +44,8 @@ for arm in ('v5','recovered'):
                          'larger_complete':spec_check.complete(larger,0.6)}
     # The registration refuses unknown evidence. Retain the legacy scorer's
     # raw counts too if an admission relies on an unmeasured completeness check.
-    confirmed = {i for i,c in coverage.items() if c['ordinary_complete'] is True
-                 and c['larger_status']=='agrees' and c['larger_draws']>=spec_check.MIN_LARGER
-                 and c['larger_complete'] is True}
+    confirmed = {i for i, c in coverage.items()
+                 if spec_check.admission(verdicts[tag+'/'+c['name']], require_larger=True) is None}
     for panel in panels:
         filename = 'problem-levels-200.json' if panel == 'clean-200' else 'problem-levels.json'
         saved = json.loads((out/filename).read_text())

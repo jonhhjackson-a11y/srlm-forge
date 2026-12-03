@@ -16,6 +16,8 @@ import typed_values
 
 def pack(value):
     """JSON preserves small scalars and lists. Tags preserve every other Python literal type."""
+    if value is typed_values.NO_VALUE:
+        return {"no value": True}
     if type(value) is int and value.bit_length() > 2000:
         return {"int": hex(value)}
     if type(value) is str:
@@ -46,6 +48,8 @@ def unpack(value):
     if not isinstance(value, dict) or len(value) != 1:
         raise ValueError("invalid typed probe value")
     (tag, items), = value.items()
+    if tag == "no value" and items is True:
+        return typed_values.NO_VALUE
     if tag == "str" and isinstance(items, list):
         return "".join(map(chr, items))
     if tag == "int" and isinstance(items, str):
@@ -138,7 +142,8 @@ class Comparison:
             raise ValueError("no result")
         if remaining is not None:
             python_seeds._seed_value_budget([got, *heap.values()], maximum, remaining)
-        outcome = {"answer": pack(to_python._t_value_to_py(got, self.out))}
+        checked = typed_values.runtime_value(got, self.task["returns"][0]["type"], self.dts)
+        outcome = {"answer": pack(to_python._t_value_to_py(checked, self.out))}
         if self.mods:
             outcome["heap"] = pack([to_python._t_value_to_py(heap[self.names[i][0]], "array") for i in self.mods])
         return args, outcome
@@ -166,7 +171,7 @@ class Comparison:
         def add(env):
             try:
                 args, outcome = self.result(env)
-            except (interp.Budget, interp.Undef, RecursionError, ZeroDivisionError, OverflowError, TypeError, ValueError):
+            except (interp.Budget, interp.Undef, RecursionError, ZeroDivisionError, OverflowError, TypeError, ValueError, typed_values.Unreadable):
                 return
             if "refuses" in outcome:
                 if len(refusals) < outside:
@@ -276,8 +281,9 @@ def replay(task, src, fn, tests, probes):
     """Check both implementations on the recorded calls. The Python runs once, in its sandbox."""
     try:
         checks, shown, inputs = _replay_checks(task, fn, tests, probes)
-    except ValueError as why:
-        if "integer string conversion" not in str(why) or not (0 < sys.get_int_max_str_digits() < sys.int_info.default_max_str_digits):
+    except (ValueError, typed_values.Unreadable) as why:
+        cause = why.__context__ if isinstance(why, typed_values.Unreadable) else why
+        if "integer string conversion" not in str(cause) or not (0 < sys.get_int_max_str_digits() < sys.int_info.default_max_str_digits):
             raise
         # The engine sorts map keys in decimal. Retry only the t calculation with its usual limit.
         cmd = [sys.executable, "-E", "-s", "-B", "-X", f"int_max_str_digits={sys.int_info.default_max_str_digits}", __file__]
@@ -330,18 +336,29 @@ class SpecificationCalls:
                     row["answer"] = pack(reply)
                 return reply
             finally:
-                if self.recorded is not None and self.difference is None:
-                    expected = self.recorded[len(self.calls)]
-                    if row.keys() != expected.keys() or any(not to_python._t_same(unpack(row[k]), unpack(expected[k])) for k in row):
-                        self.difference = f"the recorded Python reply differs at {literal(pack(args))}"
-                self.calls.append(row)
+                self._record(row, args)
         return one
+
+    def _record(self, row, args=None):
+        if self.recorded is not None and self.difference is None:
+            expected = self.recorded[len(self.calls)]
+            if row.keys() != expected.keys() or any(not to_python._t_same(unpack(row[k]), unpack(expected[k])) for k in row):
+                self.difference = (f"the recorded Python reply differs at {literal(pack(args))}" if args is not None
+                                   else "the final specification draw differs")
+        self.calls.append(row)
+
+    def finish(self):
+        # A trailing draw can fail its declared input type before the Python runs.
+        if self.pending:
+            self._record({"draw": self.pending})
+            self.pending = []
 
 
 def measure(task, entry, code, recorded=None):
     import spec_gate
     evidence = SpecificationCalls(recorded)
     result = spec_gate.judge(task, entry, code, evidence=evidence)
+    evidence.finish()
     if recorded is None:
         result["specification calls"] = evidence.calls
     elif evidence.difference or len(evidence.calls) != len(recorded):

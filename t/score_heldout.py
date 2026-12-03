@@ -27,7 +27,7 @@ complete task-id -> Boolean ``clean``, ``spec_agrees`` and ``tests_pass`` maps
 plus their matching counts, ``recited`` (a clean answer that is a training
 document, names erased) when ``--corpus`` names that tag's corpus, and the
 ``answered_count`` with a ``partial`` flag. ``spec_agrees`` is true only for a
-clean answer with current-task agreement evidence. Missing, malformed,
+clean answer with admitted comparison evidence for the current task. Missing, malformed,
 untested, or incompletely graded answers are explicitly ``false`` rather than
 omitted, so a comparison cannot quietly change its paired population. The
 human-readable table remains on standard output. Schema 1 (clean and
@@ -49,6 +49,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import spec_check
 import spec_experiment as se                                    # noqa: E402
 
 CLEAN = "verified / refuted"
@@ -65,20 +66,21 @@ def clean_eval_ids(eval_ids: set[int]) -> set[int]:
     return set(eval_ids) - set(decontamination().overlap_eval_ids)
 
 
-def checked_spec(result: dict, task_file: Path) -> str | None:
-    """A set was checked only for the exact task contents its evidence describes."""
-    from spec_check import task_sha256
-    if result.get("status") not in {"agrees", "disagrees"}:
-        return None
-    if result.get("status") == "agrees" and result.get("draws", 0) <= 0:
+def checked_spec(result: dict, task_file: Path, floor: float = spec_check.MIN_COMPLETENESS,
+                 *, require_larger: bool = False) -> str | None:
+    """Read only independent evidence bound to the current task."""
+    if result.get("reference_tests") != "pass":
         return None
     try:
         task = json.loads(task_file.read_text(encoding="utf-8"))
-        if result.get("task_sha256") == task_sha256(task):
-            return result["status"]
+        if result.get("task_sha256") != spec_check.task_sha256(task):
+            return None
     except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
+        return None
+    larger = result.get("larger")
+    if result.get("status") == "disagrees" or (isinstance(larger, dict) and larger.get("status") == "disagrees"):
+        return "disagrees"
+    return "agrees" if spec_check.admission(result, floor, require_larger=require_larger) is None else None
 
 
 def corpus_keys(path: Path) -> dict:

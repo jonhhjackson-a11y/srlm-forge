@@ -22,14 +22,9 @@ What counts, stated rather than implied:
   it, the interpreter finds it undefined or runs out of budget, or the reference raises, times out,
   runs out of recursion or memory. EvalPlus filters inputs outside the ground truth's precondition for
   the same reason: "ill-formed inputs can incur undefined behaviors ... false-positives".
-- The reference's answer is read as a value of the program's own type, the way the pool reads an
-  assertion's expected literal (mbpp_dfy._literal: a one-character string is a t character, a string is
-  its code points) plus the leniencies Python's own == grants (True == 1, 20.0 == 20). The answer is kept
-  as the reference gave it (behavioural_decontam.Runner's `read` hook) and read only at comparison time,
-  as EvalPlus keeps the ground truth's raw outputs (receipt 4c1b6361a8b4): 'a' is 97 where the program
-  returns an int and the one-element string [97] where it returns a seq, which a canonical form fixed in
-  advance cannot tell apart. An answer with no such reading (a non-integral float, None, a dict, a list
-  where the program returns an int) drops the draw.
+- Both answers are read at the task's declared return type. A one-character string represents its code
+  point at int and a one-element sequence at seq. A whole-number float can represent an int. A bool
+  has its own type. An answer with no reading at the declared type drops the draw.
 - A drawn string whose code point render() would clamp is dropped: the reference would be asked another
   question than the program.
 - The gate stays conservative the other way: a reference that does not load, a kind no draw can
@@ -44,10 +39,12 @@ counts and the first differing input, so a clearance on one input among many is 
 from __future__ import annotations
 
 import sys
+import copy
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import typed_values
 import behavioural_decontam as bd                                # noqa: E402
 import spec_experiment as se                                     # noqa: E402
 
@@ -75,97 +72,19 @@ NEAR_TWIN_FRACTION = 0.10
 MAX_CODE_POINT = 0x10FFFF
 
 
-class Opaque:
-    """A reference answer no t value can be read from (a dict, a set, a generator), named by its type."""
-
-    __slots__ = ("kind",)
-
-    def __init__(self, kind: str):
-        self.kind = kind
-
-    def __repr__(self) -> str:
-        return f"<{self.kind}>"
-
-    def __eq__(self, other) -> bool:
-        return isinstance(other, Opaque) and other.kind == self.kind
-
-    def __hash__(self) -> int:
-        return hash(("Opaque", self.kind))
-
-
 def answer_form(value):
-    """A reference's answer copied into immutable Python: None, bool, int, float and str as they are, a
-    list or tuple as a tuple of forms, anything else Opaque. Strings stay strings (canon would not keep
-    them), and a list the reference goes on mutating cannot change the answer after it was given."""
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, (list, tuple)):
-        return tuple(answer_form(x) for x in value)
-    return Opaque(type(value).__name__)
+    """Keep a snapshot of the Python literal for a later comparison at the task's type."""
+    if isinstance(value, (tuple, list)):
+        return tuple(answer_form(item) for item in value)
+    return copy.deepcopy(value)
 
 
-def _int(form):
-    """A form as a t int: an int, a bool (True == 1 to Python), an integral float, a one-character string
-    (a t character); else None."""
-    if isinstance(form, bool):
-        return int(form)
-    if isinstance(form, int):
-        return form
-    if isinstance(form, float):
-        if form == form and form not in (float("inf"), float("-inf")) and form.is_integer():
-            return int(form)
+def read_answer(form, task):
+    """Read an oracle answer at the declared return type, including empty collections."""
+    try:
+        return se.result_value(task, form)
+    except typed_values.Unreadable:
         return None
-    if isinstance(form, str) and len(form) == 1:
-        return ord(form)
-    return None
-
-
-def _row(form):
-    """A form as one row of a nested seq: a string's code points (a one-character string is a row of one,
-    as mbpp_dfy's nested_strings reading has it), or a sequence whose every element reads as an int."""
-    if isinstance(form, str):
-        return tuple(ord(c) for c in form)
-    if isinstance(form, tuple):
-        items = [_int(x) for x in form]
-        if all(x is not None for x in items):
-            return tuple(items)
-    return None
-
-
-def _depth(like: tuple) -> int:
-    """0 for the empty seq (its depth is unknown), 2 for a seq of seqs, 1 for a flat one."""
-    if not like:
-        return 0
-    return 2 if isinstance(like[0], tuple) else 1
-
-
-def read_answer(form, like):
-    """The reference's answer (an answer_form) read as a value of the program's type, the type of `like`
-    (the program's own answer: a bool, an int, or a seq as a tuple); None when it has no such reading."""
-    if isinstance(like, bool):
-        if isinstance(form, bool):
-            return form
-        if isinstance(form, (int, float)):
-            number = _int(form)
-            return bool(number) if number in (0, 1) else None
-        return None
-    if isinstance(like, int):
-        return _int(form)
-    if not isinstance(like, tuple):
-        return None
-    depth = _depth(like)
-    if isinstance(form, str):
-        return tuple(ord(c) for c in form) if depth < 2 else None
-    if not isinstance(form, tuple):
-        return None
-    if depth < 2:
-        flat = [_int(x) for x in form]
-        if all(x is not None for x in flat):
-            return tuple(flat)
-        if depth == 1:
-            return None
-    rows = [_row(x) for x in form]
-    return tuple(rows) if all(r is not None for r in rows) else None
 
 
 def faithful(value, shape) -> bool:
@@ -180,24 +99,17 @@ def faithful(value, shape) -> bool:
     return all(faithful(x, shape[1]) for x in value)
 
 
-def _tupled(value):
-    """run_point's JSON-shaped answer (interp._j: a seq as a list) back as t's own tuples."""
-    if isinstance(value, list):
-        return tuple(_tupled(x) for x in value)
-    return value
-
-
-def program_answer(task: dict, kinds: list, args: list, expected) -> tuple:
+def program_answer(task: dict, kinds: list, args: list, point: dict) -> tuple:
     """("ok", the program's answer) or (why it gave none,). The program runs through spec_experiment.run_point,
     the function its test points ran through: its requires excluding the input, a read outside a
     sequence, the interpreter's budget and a crash are its own verdicts; an arithmetic or memory error the
-    interpreter does not name is a crash too. `expected` only has to be well-formed; the answer is used."""
+    interpreter does not name is a crash too. The example supplies the character marks for the drawn call."""
     try:
-        result = se.run_point(task, {"args": list(zip(kinds, args)), "expected": expected})
+        result = se.evaluate_point(task, dict(point, args=list(zip(kinds, args))))
     except (ArithmeticError, MemoryError) as error:
         return (f"crash: {type(error).__name__}",)
     if result["verdict"] in ("pass", "fail"):
-        return ("ok", _tupled(result["got"]))
+        return ("ok", result["got"])
     return (result["verdict"],)
 
 
@@ -226,27 +138,27 @@ def draw_check(task: dict, tid: int, entry: dict, reference_runner: bd.Runner, n
     draws = bd.draws_for(tid, entry, n=n, seed=seed)
     if draws is None:
         return _decided(check, "cannot draw", f"spec_check.draw has no draw for the kinds {kinds}")
-    expected = entry["points"][0]["expected"]
+    point = entry["points"][0]
     shapes = reference_runner.shapes[tid]
     for args in draws:
         check["draws"] += 1
         if not all(faithful(a, s) for a, s in zip(args, shapes)):
             check["unfaithful"] += 1
             continue
-        mine = program_answer(task, kinds, args, expected)
+        mine = program_answer(task, kinds, args, point)
         if mine[0] != "ok":
-            check["program_silent"] += 1
+            check["no_t_reading" if mine[0] == "type" else "program_silent"] += 1
             continue
         theirs = reference_runner.call(tid, args)
         if theirs[0] != "ok":
             check["reference_silent"] += 1
             continue
-        reading = read_answer(theirs[1], mine[1])
+        reading = read_answer(theirs[1], task)
         if reading is None:
             check["no_t_reading"] += 1
             continue
         check["answered_by_both"] += 1
-        if reading == mine[1]:
+        if typed_values.same_value(reading, mine[1]):
             check["agreed"] += 1
             continue
         check["differed"] += 1

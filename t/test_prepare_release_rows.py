@@ -7,6 +7,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "recipes"))
+from test_reward_evidence import checked
 import prepare_release_rows as prep
 
 
@@ -19,7 +20,7 @@ def inputs(tmp_path):
             "returns": [{"name": "r", "type": "int"}], "requires": [],
             "ensures": [{"op": "==", "args": [{"var": "r"}, {"var": "x"}]}], "body": []}
     row = {"task_id": 7, "tasks": [task],
-           "reference": [{"status": "agrees", "draws": 1000, "completeness": 1.0, "cross_completeness": 0.95}]}
+           "reference": [{**checked(), "draws": 1000, "completeness": 1.0, "cross_completeness": 0.95}]}
     (root / "kept.jsonl").write_text(json.dumps(row) + "\n")
     report = {"pool": "v5", "draws": 1000, "floor": 0.9, "problems_kept": 1, "candidates_kept": 1}
     (root / "strict.json").write_text(json.dumps(report))

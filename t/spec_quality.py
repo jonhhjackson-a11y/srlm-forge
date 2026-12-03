@@ -96,8 +96,7 @@ def scores(task: dict, entry: dict) -> dict:
         env, refusal = se.bind_point(task, point)
         if refusal is not None:
             return {"unscorable": refusal["why"]}
-        kind, value = se.expected_value(task, point)
-        env[ret] = se._as_interp_value(kind, value)
+        env[ret] = se.expected_value(task, point)
         if clock() <= 0:
             return {"unscorable": f"scoring over {SPEC_SECONDS} s"}
         st = interp.St()
@@ -112,7 +111,7 @@ def scores(task: dict, entry: dict) -> dict:
             return {"unscorable": f"{type(e).__name__}: {e}"[:120]}
         tests += 1
         held += ok
-        typed_result = task["returns"][0].get("type") if typed_values.is_typed(point["expected"][0]) else None
+        typed_result = task["returns"][0]["type"]
         for wrong in spec_check.wrong_answers(env[ret], typed_values.datatypes_of(task), typed_result):
             probe = dict(env)
             probe[ret] = wrong
@@ -153,7 +152,10 @@ def _test_of(entry: dict, point: dict) -> tuple[str, object] | None:
     """(the problem's own `fn(args) == expected` text, the expected Python value) for the test line that parses to
     this point, read from the entry's test lists; None when no line matches."""
     import ast
-    want = (json.dumps(point.get("args"), default=repr), json.dumps(point.get("expected"), default=repr))
+    try:
+        want = (json.dumps(point.get("args"), default=repr), json.dumps(point.get("expected"), default=repr))
+    except (TypeError, ValueError):
+        return None
     rec = entry.get("rec", {})
     for src in list(rec.get("test_list") or []) + list(rec.get("challenge_test_list") or []):
         try:
@@ -181,7 +183,16 @@ def call_text(entry: dict, point: dict) -> tuple[str, object]:
     fn = entry.get("fn") or point.get("fn") or "f"
 
     def shown(k, v):
-        return repr(v) if typed_values.is_typed(k) else _literal(se._as_interp_value(k, v))   # a typed value is its literal
+        if not typed_values.is_typed(k):
+            try:
+                if k == "seq-of-seq":
+                    v = tuple(tuple(row) for row in v)
+                elif k == "seq":
+                    v = tuple(v)
+                return _literal(v)
+            except TypeError:
+                pass
+        return repr(v)
     args = ", ".join(shown(k, v) for k, v in point.get("args", []))
     ekind, evalue = point.get("expected", ["int", None])
     return f"{fn}({args}) == {shown(ekind, evalue)}", None
@@ -208,8 +219,7 @@ def witnesses(task: dict, entry: dict, limit: int = 3) -> list[str]:
         call, like = call_text(entry, point)
         if refusal is not None:
             return [f"the test `{call}` does not fit the task's signature: {refusal.get('why', refusal.get('verdict'))}"[:240]]
-        kind, value = se.expected_value(task, point)
-        env[ret] = se._as_interp_value(kind, value)
+        env[ret] = se.expected_value(task, point)
         if clock() <= 0:
             break
         outside = undefined_requires = None
@@ -247,7 +257,7 @@ def witnesses(task: dict, entry: dict, limit: int = 3) -> list[str]:
                     break
         if accepted is None:
             for wrong in spec_check.wrong_answers(env[ret], typed_values.datatypes_of(task),
-                                                  task["returns"][0].get("type") if typed_values.is_typed(point["expected"][0]) else None):
+                                                  task["returns"][0]["type"]):
                 probe = dict(env)
                 probe[ret] = wrong
                 if clock() <= 0:

@@ -177,7 +177,7 @@ def spec_twin(task: dict, gated: list[int], pool: dict) -> int | None:
         # No reference or no draws keeps the refusal: unknown is not admitted.
         import random
         try:
-            deep = spec_check.check_task(task, entry, 100, random.Random(0))
+            deep = spec_check.comparison(task, entry, 100, random.Random(0))
         except Exception:                                       # noqa: BLE001
             return tid
         if deep.get("status") != "disagrees":
@@ -300,13 +300,14 @@ def score_spec_answers(items: list[dict], cache_path: Path, *, jobs: int = 2, ho
                        batch: str = "spec") -> list[dict]:
     """Proof-only reward for spec prompts: 0 unparseable, 0.05 parses, 0.10 well
     formed, 1.0 Dafny `verified / refuted`. Items carry name, prompt, completion."""
-    cache = rl_reward.RewardCache(cache_path)
+    cache = rl_reward.RewardCache(cache_path, supplied=True)
     fresh, keys = {}, []
     for it in items:
         text = answer_task(it["prompt"], it["completion"])
         key = hashlib.sha256(f"spec:{it['name']}\n{text}".encode("utf-8")).hexdigest()
         keys.append(key)
-        if cache.get(key) is not None or key in fresh:
+        cached = cache.get(key)
+        if key in fresh or (cached and cached["version"] == cache.version and cached.get("proof_input")):
             continue
         sig: dict = {"stem": it.get("stem")}
         try:
@@ -320,10 +321,12 @@ def score_spec_answers(items: list[dict], cache_path: Path, *, jobs: int = 2, ho
             fresh[key] = ({**sig, "stage": "wf", "why": "; ".join(errs)[:300]}, None)
             continue
         fresh[key] = ({**sig, "stage": "task"}, task)
-    tasks = {t["name"]: t for (_s, t) in fresh.values() if t is not None}
+    proofs = {key: cache.supplied_proof(key, task) for key, (_sig, task) in fresh.items()}
+    tasks = {t["name"]: t for key, (_sig, t) in fresh.items() if t and proofs[key] is None}
     cells = rl_reward.prove(tasks, jobs=jobs, host=host, batch=batch) if tasks else {}
     for key, (sig, task) in fresh.items():
-        cache.put(key, sig, cells.get(task["name"]) if task is not None else None)
+        proof = proofs[key] or (cells.get(task["name"]) if task else None)
+        cache.save_supplied(key, sig, task, proof)
     out = []
     for key in keys:
         row = cache.get(key)

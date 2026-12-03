@@ -9,6 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from test_reward_evidence import checked
 import score_levels  # noqa: E402
 import spec_check  # noqa: E402
 
@@ -77,9 +78,7 @@ class WeakSpecification(unittest.TestCase):
             task = dict(real, name=name)
             (d / "tasks" / f"{name}.json").write_text(json.dumps(task), encoding="utf-8")
             lines.append(f"| {name} | " + " | ".join("verified / refuted" for _ in cols) + " |")
-            v = {"status": "agrees", "draws": 100, "task_sha256": spec_check.task_sha256(task)}
-            if share is not None:
-                v["completeness"] = share
+            v = checked(draws=100, task_sha256=spec_check.task_sha256(task), completeness=share)
             self.verdicts[f"set/{name}"] = v
         (d / "kernels.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         (d / "extract.json").write_text(json.dumps(
@@ -91,8 +90,8 @@ class WeakSpecification(unittest.TestCase):
         lv = score_levels.tag_levels("set", {1, 2, 3, 4, 5}, self.verdicts, floor)
         return {tid: v[0] for tid, v in lv.items()}
 
-    def test_without_the_option_every_agreeing_answer_counts(self):
-        self.assertEqual(self.levels(None), {1: 7, 2: 7, 3: 7, 4: 7, 5: 7})
+    def test_default_uses_the_admission_floor(self):
+        self.assertEqual(self.levels(None), {1: 7, 2: 7, 3: 0, 4: 0, 5: 0})
 
     def test_below_the_floor_is_not_counted_and_the_floor_itself_is(self):
         # problem 5 judged no mutant: nothing shows its specification pins the answer down, so it is not counted
@@ -109,26 +108,21 @@ class WeakSpecification(unittest.TestCase):
 
     def test_a_specification_that_does_not_stand_on_larger_inputs_is_not_counted_when_that_is_asked(self):
         # 2026-10-05: complete on inputs the size of the examples, and saying too little, false, or closed off past them
-        stands = {"status": "agrees", "draws": 200, "completeness": 1.0}
+        stands = {"status": "agrees", "draws": 200, "outside_requires": 0, "unjudged_draws": 0, "completeness": 1.0}
         self.verdicts["set/p1"]["larger"] = stands
         self.verdicts["set/p2"]["larger"] = {"status": "agrees", "draws": 200, "completeness": 0.14}
         self.verdicts["set/p5"]["larger"] = {"status": "disagrees", "args": [[1] * 9], "reference_said": 9}
         asked = score_levels.tag_levels("set", {1, 2, 3, 4, 5}, self.verdicts, 0.6, larger=True)
         self.assertEqual({tid: v[0] for tid, v in asked.items()}, {1: 7, 2: 0, 3: 0, 4: 0, 5: 0})
-        # not asked: every run registered before that day is scored by the rule it was registered under
-        self.assertEqual(self.levels(0.6), {1: 7, 2: 7, 3: 0, 4: 0, 5: 0})
-        self.verdicts["set/p1"]["larger"] = {"status": "agrees", "draws": 3, "completeness": 0.0}      # too few judged to say
-        self.assertEqual(score_levels.tag_levels("set", {1}, self.verdicts, 0.6, larger=True)[1][0], 7)
-        self.verdicts["set/p1"]["larger"] = {"status": "agrees", "draws": 4, "outside_requires": 30, "completeness": 1.0,
-                                             "requires_caps_size": True}
-        self.assertEqual(score_levels.tag_levels("set", {1}, self.verdicts, 0.6, larger=True)[1][0], 0)   # the requires closes it off
-        self.verdicts["set/p1"]["outside_requires"] = 700          # as narrow on the ordinary draws: not a matter of size
-        self.assertEqual(score_levels.tag_levels("set", {1}, self.verdicts, 0.6, larger=True)[1][0], 7)
-        del self.verdicts["set/p1"]["outside_requires"]
-        self.verdicts["set/p1"]["larger"]["requires_caps_size"] = False     # a requires that names no size is not judged by it
-        self.assertEqual(score_levels.tag_levels("set", {1}, self.verdicts, 0.6, larger=True)[1][0], 7)
+        self.assertEqual(self.levels(0.6), {1: 7, 2: 0, 3: 0, 4: 0, 5: 0})
+        for larger in ({"status": "agrees", "draws": 3, "completeness": 0.0},
+                       {"status": "agrees", "draws": 4, "outside_requires": 30,
+                        "completeness": 1.0, "requires_caps_size": True}):
+            self.verdicts["set/p1"]["larger"] = larger
+            self.assertEqual(score_levels.tag_levels("set", {1}, self.verdicts, 0.6, larger=True)[1][0], 0)
+        del self.verdicts["set/p1"]["larger"]
         rows, pooled = score_levels.table(["set"], {1, 2, 3, 4, 5}, self.verdicts, 0.6, larger=True)
-        self.assertEqual(pooled[">=7"], 1)                          # p1 alone: its larger inputs no longer count against it
+        self.assertEqual(pooled[">=7"], 0)
 
 
 if __name__ == "__main__":  # pragma: no cover

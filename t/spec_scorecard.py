@@ -13,8 +13,9 @@ already exist here:
 
   post-correctness   the ensures holds at the problem's own examples and at its
                      reference solution              `check_points`, `check_task`
-  post-completeness  the ensures rejects wrong answers and lazy programs
-                     `mutations` (arXiv:2608.13077) and `exploit` (arXiv:2412.06176)
+  post-completeness  the shared admission rule establishes strength. A postcondition
+                     counterexample or a measured weak mutant family establishes failure.
+                     Insufficient domain or example coverage alone leaves the score unknown.
   pre-correctness    the requires admits the problem's own examples rather than
                      narrowing the problem          `check_points.points_excluded`
   pre-completeness   the requires REJECTS inputs the problem does not define
@@ -32,6 +33,8 @@ already exist here:
 
     python3 t/spec_scorecard.py --tag locallm-r8 --tag phi4-mini-eval2-2026-09-19
 """
+from __future__ import annotations
+
 import argparse
 import json
 import random
@@ -46,6 +49,19 @@ import spec_check                                               # noqa: E402
 import spec_experiment as se                                    # noqa: E402
 
 KERNELS = {"dafny", "verus", "spark", "framac", "lean", "rocq", "fstar"}
+
+
+def post_complete(result: dict, points: dict, exploited_by: str | None) -> bool | None:
+    """Count strength with full evidence and weakness with an observed postcondition failure."""
+    evidence = {**result, **points, "exploited_by": exploited_by}
+    if spec_check.admission(evidence) is None:
+        return True
+    if points.get("points_failed") or exploited_by:
+        return False
+    if result.get("reference_tests") == "pass" and (result.get("status") == "disagrees"
+            or (result.get("status") == "agrees" and spec_check.complete(result) is False)):
+        return False
+    return None
 
 
 def score(tag: str, pool, draws: int, root: Path) -> dict:
@@ -67,36 +83,33 @@ def score(tag: str, pool, draws: int, root: Path) -> dict:
             entry = pool.get(spec_check.problem_id(name, extracted))
             if entry is None:
                 continue
-            points = spec_check.check_points(task, entry)
-            tight = spec_check.check_task(task, entry, draws, random.Random(1))
-            lazy = spec_check.exploit(task, entry)
+            tight = spec_check.comparison(task, entry, draws, random.Random(1))
         except Exception:                                       # noqa: BLE001
             continue
+        held, failed, excluded = (tight[k] for k in ("points_held", "points_failed", "points_excluded"))
+        covered = tight["points_total"] > 0 and held + failed == tight["points_total"]
+        post = None
+        if failed or tight.get("status") == "disagrees":
+            post = False
+        elif covered and tight.get("status") == "agrees":
+            post = True
         rows["clean" if tests.get(name) == "pass" else "proven_but_wrong"].append({
-            "post_correct": points["points_failed"] == 0 and points["points_held"] > 0,
-            "post_complete": not tight.get("weak", False) and lazy["exploited_by"] is None,
-            "pre_correct": points["points_excluded"] == 0,
-            # None when the reference never refused a draw, which is not the
-            # same as scoring zero: a total problem has no domain boundary to
-            # find, and averaging it in as a pass or a fail would both lie.
-            "pre_complete": (None if "pre_completeness" not in tight
-                             else tight["pre_completeness"]),
-            "exploited_by": lazy["exploited_by"]})
+            "post_correctness": post,
+            "post_completeness": post_complete(tight, tight, tight["exploited_by"]),
+            "pre_correctness": False if excluded else (True if covered else None),
+            "pre_completeness": tight.get("pre_completeness"),
+            "exploited_by": tight["exploited_by"]})
     out = {"tag": tag, "populations": {}}
     for population, items in rows.items():
         if not items:
             continue
-        n = len(items)
-        out["populations"][population] = {
-            "answers": n,
-            "post_correctness": round(sum(i["post_correct"] for i in items) / n, 3),
-            "post_completeness": round(sum(i["post_complete"] for i in items) / n, 3),
-            "pre_correctness": round(sum(i["pre_correct"] for i in items) / n, 3),
-            "pre_completeness": (round(sum(scored) / len(scored), 3) if (
-                scored := [i["pre_complete"] for i in items
-                           if i["pre_complete"] is not None]) else None),
-            "pre_completeness_n": len([i for i in items if i["pre_complete"] is not None]),
-            "exploited": sum(i["exploited_by"] is not None for i in items)}
+        summary = {"answers": len(items), "exploited": sum(i["exploited_by"] is not None for i in items)}
+        for field in ("post_correctness", "post_completeness", "pre_correctness", "pre_completeness"):
+            measured = [i[field] for i in items if i[field] is not None]
+            summary[field] = round(sum(measured) / len(measured), 3) if measured else None
+            summary[field + "_n"] = len(measured)
+        summary["post_completeness_unknown"] = len(items) - summary["post_completeness_n"]
+        out["populations"][population] = summary
     return out
 
 
@@ -110,7 +123,7 @@ def main():
     pool = se.pool(args.pool)
     root = HERE / "out" / "spec-experiment"
     results = [score(tag, pool, args.draws, root) for tag in args.tag]
-    print(f"{'tag':28} {'population':18} {'n':>4} {'post-corr':>10} {'post-comp':>10} "
+    print(f"{'tag':28} {'population':18} {'n':>4} {'post-corr':>10} {'post-comp/n':>12} {'post-unknown':>12} "
           f"{'pre-corr':>9} {'pre-comp/n':>9} {'exploited':>10}")
     for r in results:
         if "error" in r:
@@ -120,11 +133,15 @@ def main():
             # The rate is printed with the count it rests on, because these
             # counts are tiny: a bare 0.000 over one answer reads like a
             # population result and is not one.
+            rate = "n/a" if q["post_completeness"] is None else f"{q['post_completeness']:.3f}"
+            post = f"{rate}/{q['post_completeness_n']}"
             pc = ("      n/a" if q["pre_completeness"] is None
                   else f"{q['pre_completeness']:.3f}/{q['pre_completeness_n']}")
+            post_corr = "n/a" if q["post_correctness"] is None else f"{q['post_correctness']:.3f}"
+            pre_corr = "n/a" if q["pre_correctness"] is None else f"{q['pre_correctness']:.3f}"
             print(f"{r['tag']:28} {population:18} {q['answers']:4} "
-                  f"{q['post_correctness']:10.3f} {q['post_completeness']:10.3f} "
-                  f"{q['pre_correctness']:9.3f} {pc:>9} {q['exploited']:10}")
+                  f"{post_corr:>10} {post:>12} {q['post_completeness_unknown']:12} "
+                  f"{pre_corr:>9} {pc:>9} {q['exploited']:10}")
     print("\npre-completeness: of the inputs the problem's own solution refuses to "
           "compute, the fraction\nthe specification's requires also refuses. n/a means "
           "the reference never refused a draw,\nso the problem showed no domain boundary "

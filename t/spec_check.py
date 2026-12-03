@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 import contextlib
 import datetime
 import hashlib
 import json
 import re
+import pprint
 import random
 import copy
 import signal
@@ -137,6 +139,16 @@ CROSS_PER_DRAW = 3              # earlier draws whose answers are put to the ens
 MIN_COMPLETENESS = 0.6          # SAFE's floor for a usable specification (arXiv:2410.15756, 3.2)
 
 
+def reference_inputs(entry: dict) -> tuple:
+    """The oracle, its call convention and every example used to check it."""
+    rec = entry.get("rec", {})
+    return entry["fn"], rec.get("code"), rec.get("test_list"), entry.get("points")
+
+
+def reference_input(entry: dict) -> str:
+    return hashlib.sha256(pprint.pformat(reference_inputs(entry)).encode()).hexdigest()
+
+
 def keep_witnesses(old: dict, new: dict) -> dict:
     """Verdicts after a re-check, where a disagreement found earlier is not forgotten.
 
@@ -149,25 +161,33 @@ def keep_witnesses(old: dict, new: dict) -> dict:
     out = dict(new)
     for key, n in new.items():
         o = old.get(key) or {}
-        if (n.get("status") == "agrees" and o.get("status") == "disagrees"
-                and o.get("task_sha256") and o.get("task_sha256") == n.get("task_sha256")):
+        if (n.get("status") != "agrees" or o.get("reference_tests") != "pass"
+                or not o.get("reference_input") or o["reference_input"] != n.get("reference_input")
+                or not o.get("task_sha256") or o["task_sha256"] != n.get("task_sha256")):
+            continue
+        if o.get("status") == "disagrees":
             out[key] = dict(o, kept_from_an_earlier_check=True)
+        elif (o.get("larger") or {}).get("status") == "disagrees":
+            out[key] = dict(n, larger=o["larger"], kept_from_an_earlier_check=True)
     return out
 
 
 def complete(result: dict, floor: float = MIN_COMPLETENESS) -> bool | None:
     """Does an agreeing specification also pin the answer down? False when either mutant family
     measured (outputs near the right one; other inputs' answers) is rejected less than `floor` of
-    the time, True when every family measured clears it, None when no mutant was judged.
+    the time, True when every reported rate clears it, None when a usable measurement is missing.
 
     None is not a pass. A specification none of whose wrong answers could be judged (`ensures true` on a task whose
     answer has no mutant, or every wrong answer undefined) has shown nothing about pinning the answer down, so a gate,
     a score or a reward asks `pins_down` (True only) and never reads None as "not failing"; `no_wrong_answer_judged`
     names the case."""
-    shares = [result[k] for k in ("completeness", "cross_completeness") if isinstance(result.get(k), (int, float))]
-    if not shares:
+    shares = [result[k] for k in ("completeness", "cross_completeness") if result.get(k) is not None]
+    valid = [x for x in shares if type(x) in (float, int) and 0 <= x <= 1]
+    if any(x < floor for x in valid):
+        return False
+    if not valid or len(valid) != len(shares):
         return None
-    return all(x >= floor for x in shares)
+    return True
 
 
 def pins_down(result: dict, floor: float = MIN_COMPLETENESS) -> bool:
@@ -179,6 +199,85 @@ def pins_down(result: dict, floor: float = MIN_COMPLETENESS) -> bool:
 def no_wrong_answer_judged(result: dict) -> bool:
     """No mutant of either family was judged for this result (`complete` says None)."""
     return complete(result) is None
+
+
+# Ten draws and half the answered domain allow real preconditions while excluding example lookups.
+MIN_DRAWS = 10
+MIN_DOMAIN = 0.5
+
+
+def _domain_bounds(result: dict) -> tuple[float, float] | None:
+    """Bound the admitted share when an unjudged call may be inside or outside the domain."""
+    inside, outside, unjudged = (result.get(k) for k in ("draws", "outside_requires", "unjudged_draws"))
+    counts = (inside, outside, unjudged)
+    if any(type(n) is not int or n < 0 for n in counts) or not sum(counts):
+        return None
+    total = sum(counts)
+    return inside / total, (inside + unjudged) / total
+
+
+def domain(result: dict) -> float | None:
+    """Share of answered draws demonstrated inside the domain, when the counts are known."""
+    bounds = _domain_bounds(result)
+    return bounds[0] if bounds is not None else None
+
+
+def draw_assessment(result: dict, minimum: int, floor: float) -> tuple[bool | None, str | None]:
+    """Report support, a measured failure, or an incomplete measurement for a draw population."""
+    inside = result.get("draws")
+    bounds = _domain_bounds(result)
+    if bounds is not None:
+        total = inside + result["outside_requires"] + result["unjudged_draws"]
+        if total >= minimum and bounds[1] < MIN_DOMAIN:
+            return False, "spec-insufficient-domain"
+    if type(inside) is not int or inside <= 0:
+        return None, "spec-no-valid-draws"
+    if inside < minimum:
+        return None, "spec-agrees-on-too-few-draws"
+    measured = complete(result, floor)
+    if measured is False:
+        return False, "spec-too-weak"
+    if bounds is None or bounds[0] < MIN_DOMAIN:
+        return None, "spec-domain-unmeasured"
+    if measured is None:
+        return None, "spec-no-wrong-answer-judged"
+    return True, None
+
+
+def admission(result: dict, floor: float = MIN_COMPLETENESS, *, require_larger: bool = False) -> str | None:
+    """Require ordinary agreement, tested reference, example and domain coverage, an exploit check
+    and measured mutant rejection. A larger-input failure vetoes admission. Only require_larger
+    asks for a usable larger measurement when those probes are inconclusive."""
+    if result.get("reference_tests") == "reference does not reproduce its tests":
+        return "spec-reference-failed"
+    if result.get("status") == "disagrees":
+        return "spec-not-agrees"
+    if result.get("status") != "agrees":
+        return "spec-unchecked"
+    if result.get("reference_tests") != "pass":
+        return "spec-reference-unchecked"
+    if result.get("ambiguous"):
+        return "spec-solutions-disagree"
+    if result.get("exploited_by") is not None:
+        return "spec-exploited"
+    if result.get("points_failed"):
+        return "spec-contradicts-example"
+    if result.get("over_constrained"):
+        return "spec-refuses-every-example"
+    if result.get("points_excluded"):
+        return "spec-examples-excluded"
+    total, held = result.get("points_total"), result.get("points_held")
+    if (type(total) is not int or total <= 0 or type(held) is not int or held != total
+            or any(type(result.get(k)) is not int or result[k] != 0 for k in ("points_failed", "points_excluded"))):
+        return "spec-examples-unchecked"
+    if "exploited_by" not in result:
+        return "spec-exploit-unchecked"
+    floor = max(MIN_COMPLETENESS, floor)
+    _, refusal = draw_assessment(result, MIN_DRAWS, floor)
+    if refusal:
+        return refusal
+    supported, refusal = larger_assessment(result.get("larger"), floor, result)
+    return refusal if supported is False or require_larger else None
 
 
 def draw(kind: str, rnd: random.Random, like=None, strings: bool = False):
@@ -318,43 +417,54 @@ def caps_size(task: dict) -> bool:
     return walk(task.get("requires", []))
 
 
-def _admitted(result: dict) -> float | None:
-    inside, outside = result.get("draws", 0) or 0, result.get("outside_requires", 0) or 0
-    return inside / (inside + outside) if inside + outside else None
+def larger_assessment(larger: dict | None, floor: float = MIN_COMPLETENESS,
+                      ordinary: dict | None = None) -> tuple[bool | None, str | None]:
+    """Distinguish a usable larger comparison, an observed failure and insufficient evidence."""
+    unknown = None, "spec-larger-unmeasured"
+    if not isinstance(larger, dict):
+        return unknown
+    status = larger.get("status")
+    if status == "disagrees":
+        return False, "the specification is false at the solution's answer on an input larger than the examples"
+    outside = larger.get("outside_requires")
+    if larger.get("requires_caps_size") and type(outside) is int and outside >= 0:
+        bounds = _domain_bounds(larger)
+        if status == "no valid draws" and outside >= MIN_LARGER and bounds == (0.0, 0.0):
+            return False, "the requires closes off inputs larger than the examples"
+        before = _domain_bounds(ordinary or {})
+        if (status == "agrees" and bounds is not None and before is not None
+                and larger["draws"] + outside >= MIN_LARGER and bounds[1] < LARGER_DOMAIN_RATIO * before[0]):
+            return False, "the requires closes off inputs larger than the examples"
+    if status not in ("agrees", "no valid draws"):
+        return unknown
+    supported, why = draw_assessment(larger, MIN_LARGER, floor)
+    if why == "spec-too-weak":
+        return False, "the specification says too little about inputs larger than the examples"
+    if supported is None or (supported and status != "agrees"):
+        return unknown
+    return supported, why
 
 
-def larger_reason(larger: dict | None, floor: float = 0.6, ordinary: dict | None = None) -> str | None:
-    """Why a specification that stands on inputs the size of the examples does not stand on larger ones
-    (`larger_inputs`'s result); None when it does, when it was not measured, or when too few larger inputs could be
-    judged to say. `ordinary` is the same check's result on the ordinary draws, for the `requires` (above)."""
-    if not larger:
-        return None
-    if larger.get("status") == "disagrees":
-        return "the specification is false at the solution's answer on an input larger than the examples"
-    if (larger.get("status") == "no valid draws" and larger.get("requires_caps_size")
-            and (larger.get("outside_requires") or 0) >= MIN_LARGER):
-        return "the requires closes off inputs larger than the examples"      # it admitted none of them
-    if larger.get("status") != "agrees":
-        return None
-    inside, outside = larger.get("draws", 0) or 0, larger.get("outside_requires", 0) or 0
-    if larger.get("requires_caps_size") and inside + outside >= MIN_LARGER:
-        before = _admitted(ordinary) if ordinary else None
-        if _admitted(larger) < LARGER_DOMAIN_RATIO * (before if before is not None else 1.0):
-            return "the requires closes off inputs larger than the examples"
-    if inside >= MIN_LARGER and complete(larger, floor) is False:
-        return "the specification says too little about inputs larger than the examples"
-    return None
+def larger_reason(larger: dict | None, floor: float = MIN_COMPLETENESS, ordinary: dict | None = None) -> str | None:
+    """Return a reason only for an observed failure on larger inputs."""
+    supported, reason = larger_assessment(larger, floor, ordinary)
+    return reason if supported is False else None
 
 
-_LARGER_KEEP = ("status", "draws", "outside_requires", "completeness", "cross_completeness", "mutants_rejected",
+_LARGER_KEEP = ("status", "draws", "outside_requires", "unjudged_draws", "completeness", "cross_completeness", "mutants_rejected",
                 "mutants_accepted", "cross_rejected", "cross_accepted", "skipped", "args", "reference_said", "ensures",
                 "weak_witness", "cross_witness")
 
 
-def larger_inputs(task: dict, entry: dict, seed, n: int = LARGER_DRAWS, oracle=None, drawer=None) -> dict:
+def larger_inputs(task: dict, entry: dict, seed, n: int = LARGER_DRAWS, oracle=None, drawer=None, *, evidence=None) -> dict:
     """The check on `n` inputs larger than the examples, from a generator of its own (seeded by `seed`), so asking
     for it moves no other draw. What a verdict stores under "larger"."""
-    r = check_task(task, entry, n, random.Random(f"larger:{seed}"), oracle=oracle, drawer=drawer or beyond_drawer(len(task["params"])))
+    try:
+        r = check_task(task, entry, n, random.Random(f"larger:{seed}"), oracle=oracle,
+                       drawer=drawer or beyond_drawer(len(task["params"])), evidence=evidence)
+    except Exception as error:
+        # Keep a failed probe local to the larger population so the ordinary evidence survives.
+        return {"status": f"not measured ({type(error).__name__})"}
     return {**{k: r[k] for k in _LARGER_KEEP if k in r}, "requires_caps_size": caps_size(task)}
 
 
@@ -372,33 +482,21 @@ def to_t(value, kind: str | None = None):
     one-character string is that character, as the notation's 'a' is sugar for 97; a list whose
     every element is a one-character string is a flat seq of code points (`split('python') ==
     ['p', 'y', ...]`), as the assertion parser reads that literal, unless the kind is seq-of-seq."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        # The problem's own assertions compare with Python equality, under which 3.0 == 3
-        # (EvalPlus compares outputs the same way: evalplus/eval/__init__.py, `out == exp`).
-        # MBPP 78's solution returns (n + 1) / 2. A float that is not a whole number has no t value.
-        if value != value or value in (float("inf"), float("-inf")) or value != int(value):
-            raise TypeError("unsupported reference result: a float that is not a whole number")
-        return int(value)
-    if isinstance(value, str):
-        if kind == "int" and len(value) == 1:
-            return ord(value)
-        return tuple(ord(c) for c in value)
-    if isinstance(value, (list, tuple)):
-        # `kind` is the pool's name for a nested value (`seq-of-seq`) when a point is read and the
-        # TASK's declared type (surface.py's {"seq": "seq"} for `seq<seq>`) when a reference result
-        # is read. Until 2026-10-01 only the first spelling counted as nested here, so a reference
-        # that returned ['i'] for a task returning `seq<seq>` was read as the flat string (105,)
-        # and the `ensures` then took len() of an integer ("interpreter refused").
-        nested = kind == "seq-of-seq" or kind == {"seq": "seq"}
-        if not nested and value and all(isinstance(x, str) and len(x) == 1 for x in value):
-            return tuple(ord(x) for x in value)
-        inner = "seq" if nested else None
-        return tuple(to_t(x, inner) for x in value)
-    raise TypeError(f"unsupported reference result: {type(value).__name__}")
+    if kind is None:
+        if isinstance(value, bool):
+            kind = "bool"
+        elif isinstance(value, str):
+            kind = "seq"
+        elif isinstance(value, (tuple, list)):
+            if any(isinstance(x, (tuple, list)) or isinstance(x, str) and len(x) != 1 for x in value):
+                return tuple(to_t(x) for x in value)
+            kind = "seq"
+        else:
+            kind = "int"
+    try:
+        return typed_values.read_at(value, kind)
+    except typed_values.Unreadable as why:
+        raise TypeError(str(why)) from None
 
 
 def string_positions(entry: dict) -> list[int]:
@@ -417,29 +515,12 @@ def string_positions(entry: dict) -> list[int]:
     return []
 
 
-def bound_inputs(params: list, args: list, positions: list[int], typed: list[int] | tuple = (),
-                 datatypes: dict | None = None) -> dict:
-    """The drawn arguments as interpreter values under the task's parameters. A character drawn
-    for a string position is a one-character string where the task declares a string: the
-    problem's first assertion passed a one-character literal, the kinds therefore say `int`, and
-    a task that (rightly) declares `seq` used to be handed an integer and the check ended with
-    "interpreter refused" (spec_experiment.mark_characters has the test-harness half).
-
-    `typed`: positions whose kind the reader typed (t/typed_values.py); the drawn value there is read at the
-    declared type, and raises TypeError when it does not read, as for any value with no t form."""
-    env = {}
-    for i, (p, a) in enumerate(zip(params, args)):
-        if i in typed:
-            try:
-                env[p["name"]] = typed_values.read_at(a, p.get("type"), datatypes)
-            except typed_values.Unreadable as why:
-                raise TypeError(str(why)) from None
-            continue
-        if i in positions and p.get("type") == "seq" and isinstance(a, int) and not isinstance(a, bool):
-            env[p["name"]] = (a,)
-        else:
-            env[p["name"]] = to_t(a)
-    return env
+def bound_inputs(params, args, positions, *, datatypes=None, kinds=None):
+    """Use the example binder for the drawn arguments as well."""
+    if kinds is None:
+        kinds = ["int" if isinstance(v, int) else None for v in args]
+    return {p["name"]: se.argument_value(kind, value, p["type"], datatypes, i in positions)
+            for i, (p, kind, value) in enumerate(zip(params, kinds, args))}
 
 
 def nested_string_positions(entry: dict) -> list[int]:
@@ -534,7 +615,7 @@ def mutations(value):
     for candidate in out:
         if candidate == value:
             continue                       # not a wrong answer; says nothing either way
-        key = repr(candidate)
+        key = interp._tv(candidate)
         if key not in seen:
             seen.add(key)
             unique.append(candidate)
@@ -548,7 +629,18 @@ def wrong_answers(value, datatypes: dict | None = None, ty=None) -> list:
     answers; without them no mutant would be judged and a specification that says nothing would pass. Every value
     `mutations` handles keeps its `mutations` result."""
     if ty is not None or typed_values.compound(value):
-        return typed_values.mutations(value, datatypes, ty=ty)
+        wrong = typed_values.mutations(value, datatypes, ty=ty)
+        if ty is None:
+            return wrong
+        valid = []
+        for candidate in wrong:
+            try:
+                typed_values.runtime_value(candidate, ty, datatypes)
+            except typed_values.Unreadable:
+                continue
+            if not typed_values.same_value(candidate, value):
+                valid.append(candidate)
+        return valid
     return mutations(value)
 
 
@@ -663,8 +755,7 @@ def exploit(task: dict, entry: dict) -> dict:
     """
     funs = interp.funs_of(task, task["body"])
     name = task["returns"][0]["name"]
-    points = [p for p in entry.get("points", [])
-              if len(p.get("args", [])) == len(task["params"])]
+    points = se.mark_characters(dict(entry, points=[dict(p) for p in entry.get("points", [])]))["points"]
     if not points:
         return {"exploited_by": None, "lazy_programs_tried": 0}
     tried = 0
@@ -673,15 +764,14 @@ def exploit(task: dict, entry: dict) -> dict:
         satisfied = disagreed = 0
         for point in points:
             try:
-                args = [to_t(v) for _k, v in point["args"]]
-                guess = lazy(args)
-                if guess is None:
+                env, refusal = se.bind_point(task, point)
+                if refusal:
                     satisfied = -1
-                    break                      # this lazy program does not type here
-                env = {p["name"]: a for p, a in zip(task["params"], args)}
-                env[name] = to_t(guess) if not isinstance(guess, tuple) else guess
-                expected = to_t(point["expected"][1])
-            except (TypeError, KeyError, IndexError, ValueError):
+                    break
+                guess = lazy(list(env.values()))
+                env[name] = se.result_value(task, guess, runtime=True)
+                expected = se.expected_value(task, point)
+            except (TypeError, KeyError, IndexError, ValueError, typed_values.Unreadable):
                 satisfied = -1
                 break
             st = interp.St()
@@ -698,7 +788,7 @@ def exploit(task: dict, entry: dict) -> dict:
                 satisfied = -1
                 break
             satisfied += 1
-            disagreed += int(env[name] != expected)
+            disagreed += int(not typed_values.same_value(env[name], expected))
         if satisfied > 0 and disagreed > 0:
             # It satisfied the specification everywhere the precondition allowed
             # and still answered the problem wrongly at least once.
@@ -707,48 +797,9 @@ def exploit(task: dict, entry: dict) -> dict:
     return {"exploited_by": None, "lazy_programs_tried": tried}
 
 
-def _seq_like(ty) -> bool:
-    return ty == "seq" or (isinstance(ty, dict) and set(ty) == {"seq"})
-
-
-def as_param(v, ty):
-    """A pool value read at a parameter's declared type: the extractor reads a one-character string as its code
-    point (`'x'` is 120), which for a seq parameter is the one-element sequence, not an int."""
-    if _seq_like(ty) and isinstance(v, int) and not isinstance(v, bool):
-        return (v,)
-    return v
-
-
 def fits_type(v, ty) -> bool:
-    """Whether an interpreter value has the shape the declared t type names (int, bool, real, seq, set, map,
-    pair, tuple); a shape this does not know passes. A reference answer of another shape is no t value for
-    the declared return, and must not be compared as one."""
-    from fractions import Fraction
-    if ty == "int":
-        return isinstance(v, int) and not isinstance(v, bool)
-    if ty == "bool":
-        return isinstance(v, bool)
-    if ty == "real":
-        return isinstance(v, (int, Fraction)) and not isinstance(v, bool)
-    if _seq_like(ty):
-        return isinstance(v, (list, tuple))
-    if ty == "set" or (isinstance(ty, dict) and set(ty) == {"set"}):
-        return isinstance(v, (set, frozenset))
-    if isinstance(ty, dict) and set(ty) == {"map"}:
-        return isinstance(v, dict)
-    if isinstance(ty, dict) and set(ty) == {"pair"}:
-        return isinstance(v, (list, tuple)) and len(v) == 2
-    if isinstance(ty, dict) and set(ty) == {"tuple"}:
-        return isinstance(v, (list, tuple)) and len(v) == len(ty["tuple"])
-    return True
-
-
-def _example_value(kind, v, ty, task: dict, result: bool = False):
-    """One of a problem's own values at a declared type: a typed kind's literal read there (t/typed_values.py),
-    any other kind unchanged."""
-    if typed_values.is_typed(kind):
-        return typed_values.read_at(v, ty, typed_values.datatypes_of(task))
-    return to_t(v, ty) if result else as_param(to_t(v, ty), ty)
+    """Whether the complete value reads at the declared type."""
+    return typed_values.fits(v, ty)
 
 
 def check_points(task: dict, entry: dict) -> dict:
@@ -774,19 +825,16 @@ def check_points(task: dict, entry: dict) -> dict:
     funs = interp.funs_of(task, task["body"])
     name = task["returns"][0]["name"]
     held = failed = excluded = 0
+    skipped = Counter()
     first = None
-    for point in entry.get("points", []):
-        if len(point.get("args", [])) != len(task["params"]):
-            # zip() would silently truncate here and check a task against a
-            # point it does not fit, which is a verdict about nothing.
-            continue                       # arity differs; check_task reports that separately
-        try:
-            env = {p["name"]: _example_value(k, v, p.get("type"), task)
-                   for p, (k, v) in zip(task["params"], point["args"])}
-            env[name] = _example_value(point["expected"][0], point["expected"][1], task["returns"][0].get("type"), task,
-                                       result=True)
-        except (TypeError, KeyError, IndexError, ValueError, typed_values.Unreadable):
-            continue                       # a point this task cannot even be asked about
+    examples = [dict(p) for p in entry.get("points", [])]
+    se.mark_characters(dict(entry, points=examples))
+    for point in examples:
+        env, refusal = se.bind_point(task, point)
+        if refusal is not None:
+            skipped[refusal.get("reason", refusal["verdict"])] += 1
+            continue
+        env[name] = se.expected_value(task, point)
         if len(env) != len(task["params"]) + 1:
             continue                       # duplicate parameter names collapsed the env
         st = interp.St()
@@ -813,6 +861,8 @@ def check_points(task: dict, entry: dict) -> dict:
             if first is None:
                 first = {"args": [v for _k, v in point["args"]], "expected": point["expected"][1]}
     out = {"points_held": held, "points_failed": failed, "points_excluded": excluded}
+    if skipped:
+        out["points_skipped"] = dict(skipped)
     if excluded and not held and not failed:
         out["over_constrained"] = True     # it refused every example it was given
     if first is not None:
@@ -820,7 +870,57 @@ def check_points(task: dict, entry: dict) -> dict:
     return out
 
 
-def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None, drawer=None) -> dict:
+def reference_tests(fn, entry: dict, task: dict) -> str:
+    """Replay every example through the oracle with the argument shapes used on draws."""
+    if fn is None:
+        return "no reference"
+    if not entry.get("points"):
+        return "no examples extracted"
+    positions, nested = string_positions(entry), nested_string_positions(entry)
+    for point in se.mark_characters(dict(entry, points=[dict(p) for p in entry["points"]]))["points"]:
+        try:
+            kinds, args = zip(*point["args"]) if point["args"] else ((), ())
+            typed = [i for i, k in enumerate(kinds) if typed_values.is_typed(k)]
+            with deadline(2):
+                got = fn(*python_arguments(copy.deepcopy(list(args)), positions, nested, typed))
+            same = typed_values.same_value(se.result_value(task, got), se.expected_value(task, point))
+        except typed_values.Unreadable:
+            return "reference does not reproduce its tests"
+        except Exception:
+            return "reference does not run"
+        if not same:
+            return "reference does not reproduce its tests"
+    return "pass"
+
+
+def tested_reference(task: dict, entry: dict, oracle=None, tests_passed=None):
+    """Check the corpus source or sandboxed oracle and its draw-time call convention."""
+    if oracle is None:
+        rec = entry.get("rec", {})
+        oracle = reference(rec, entry["fn"])
+        if oracle and rec.get("test_list"):
+            tests_passed = passes_own_tests(rec["code"], entry)
+    elif entry.get("rec", {}).get("test_list") and tests_passed is None:
+        return oracle, "reference tests unchecked"
+    if tests_passed is False:
+        return oracle, "reference does not reproduce its tests"
+    return oracle, reference_tests(oracle, entry, task)
+
+
+def comparison(task: dict, entry: dict, n: int, rnd: random.Random, *, oracle=None, tests_passed=None, evidence=None) -> dict:
+    """Collect the independent evidence used for admission, including failures at supplied examples."""
+    points = check_points(task, entry)
+    result = dict(points, points_total=len(entry.get("points", [])), **exploit(task, entry))
+    if oracle is None:
+        result["reference_input"] = reference_input(entry)
+    oracle, tested = tested_reference(task, entry, oracle, tests_passed)
+    result["reference_tests"] = tested
+    if tested != "pass":
+        return dict(result, status=tested)
+    return dict(result, **check_task(task, entry, n, rnd, oracle=oracle, evidence=evidence))
+
+
+def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None, drawer=None, *, evidence=None) -> dict:
     """One task against its problem's solution: how many draws agreed, and the first that did not.
 
     `oracle`, when given, is called in place of the problem's reference solution, with the same
@@ -836,6 +936,9 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         return {"status": "no reference"}
     if not entry.get("points"):
         return {"status": "no examples extracted"}
+    if evidence is not None:
+        draw_one = evidence.drawer(draw_one)
+        fn = evidence.oracle(fn)
     kinds = [k for k, _v in entry["points"][0]["args"]]
     if len(kinds) != len(task["params"]):
         return {"status": "arity differs from the problem"}
@@ -850,10 +953,8 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
              if [k for k, _v in p.get("args", [])] == kinds]
     positions = string_positions(entry)
     nested = nested_string_positions(entry)
-    # Positions the reader typed (t/typed_values.py) are drawn in their examples' shapes and read at the declared
-    # types; the result too, when its kind is typed.
+    # Typed literal arguments retain their Python shape when passed to the reference.
     typed = [i for i, k in enumerate(kinds) if typed_values.is_typed(k)]
-    typed_result = typed_values.is_typed(entry["points"][0]["expected"][0])
     dts = typed_values.datatypes_of(task)
     funs = interp.funs_of(task, task["body"])
     agreed = 0
@@ -862,7 +963,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
     # then never counted. EvalPlus drops such an input and goes on (gen/util/__init__.py,
     # trusted_check_exec); so does this, counting what it dropped. A check stops early after
     # MAX_REFERENCE_TIMEOUTS draws the reference did not finish, so one task costs seconds.
-    skipped = {"reference did not finish": 0, "reference result has no t value": 0}
+    skipped = Counter()
     rejected = accepted = 0            # the completeness half: wrong outputs the ensures catches
     weak_witness = None
     # 2026-10-01: the mutants above are wrong outputs NEAR the right one, so a specification that
@@ -878,7 +979,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
     # about the `ensures`, and they were not counted, so a task whose `requires` admits little more
     # than the problem's own examples read "agrees" on the few draws that landed inside. Counted
     # now and reported (`outside_requires`); t/spec_gate.py decides on it, this check does not.
-    outside = 0
+    outside = unjudged = 0
     # The fourth quadrant. vACT's four-way split (arXiv:2604.00280) wants inputs
     # the problem REJECTS, and this corpus ships none, which is why
     # spec_scorecard.py has printed "pre-completeness NOT MEASURED" since it was
@@ -915,6 +1016,11 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         if any(a is None for i, a in enumerate(args) if i not in typed) or any(a is typed_values.NO_VALUE for a in args):
             return {"status": f"cannot draw {kinds}"}
         try:
+            env = bound_inputs(task["params"], args, positions, datatypes=dts, kinds=kinds)
+        except typed_values.Unreadable:
+            skipped["input has no t value"] += 1
+            continue
+        try:
             with deadline(5):
                 out = fn(*python_arguments(copy.deepcopy(args), positions, nested, typed))   # a deep copy shields the draw from a mutating reference
         except Timeout:
@@ -926,13 +1032,9 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
             # it is incomplete on the input side. Timeouts are handled above and
             # deliberately do not reach here: not finishing is a different
             # failure from not being defined.
-            try:
-                env_in = bound_inputs(task["params"], args, positions, typed, dts)
-            except TypeError:
-                continue                     # no t value for the input: cannot ask
             st_in = interp.St()
             try:
-                admits = all(interp.ev(c, env_in, funs, st_in) is True
+                admits = all(interp.ev(c, env, funs, st_in) is True
                              for c in task.get("requires", []))
             except (interp.Undef, interp.Budget, RecursionError, ZeroDivisionError):
                 continue                     # undefined on this input is a rejection by refusal
@@ -946,16 +1048,9 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
             continue
         reference_ran += 1
         try:
-            env = bound_inputs(task["params"], args, positions, typed, dts)
-            if typed_result:
-                env[task["returns"][0]["name"]] = typed_values.read_at(out, task["returns"][0].get("type"), dts)
-            else:
-                env[task["returns"][0]["name"]] = to_t(out, task["returns"][0].get("type"))
+            env[task["returns"][0]["name"]] = se.result_value(task, out)
         except (TypeError, typed_values.Unreadable):
             skipped["reference result has no t value"] += 1
-            continue
-        if not typed_result and not fits_type(env[task["returns"][0]["name"]], task["returns"][0].get("type")):
-            skipped["reference result has no t value"] += 1     # a seq where the task declares an int, and so on
             continue
         st = interp.St()
         try:
@@ -965,6 +1060,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
             bad = [i for i, e in enumerate(task.get("ensures", []))
                    if interp.ev(e, env, funs, st) is not True]
         except (interp.Undef, interp.Budget, RecursionError, ZeroDivisionError):
+            unjudged += 1
             continue
         except Exception:                                       # noqa: BLE001
             return {"status": "interpreter refused"}
@@ -976,7 +1072,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         # one? Nothing else in this project asks, and a specification that
         # cannot tell them apart is what the proven-but-wrong column is made of.
         for wrong in wrong_answers(env[task["returns"][0]["name"]], dts,
-                                   task["returns"][0].get("type") if typed_result else None):
+                                   task["returns"][0]["type"]):
             probe = dict(env)
             probe[task["returns"][0]["name"]] = wrong
             st2 = interp.St()
@@ -996,7 +1092,7 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
                 rejected += 1
         right = env[task["returns"][0]["name"]]
         for other_args, other_out, other in answered[-CROSS_PER_DRAW:]:
-            if other == right:
+            if typed_values.same_value(other, right):
                 continue                   # the same answer is not a wrong one here
             probe = dict(env)
             probe[task["returns"][0]["name"]] = other
@@ -1017,10 +1113,9 @@ def check_task(task: dict, entry: dict, n: int, rnd: random.Random, oracle=None,
         answered.append((args, out, right))
     status = ("agrees" if agreed else
               "reference result has no t value" if skipped["reference result has no t value"] else
-              "reference did not finish" if skipped["reference did not finish"] else "no valid draws")
-    result = {"status": status, "draws": agreed}
-    if outside:
-        result["outside_requires"] = outside
+              "reference did not finish" if skipped["reference did not finish"] else
+              "input has no t value" if skipped["input has no t value"] else "no valid draws")
+    result = {"status": status, "draws": agreed, "outside_requires": outside, "unjudged_draws": unjudged}
     if any(skipped.values()):
         result["skipped"] = {k: v for k, v in skipped.items() if v}
     if rejected or accepted:
@@ -1094,6 +1189,11 @@ def main() -> int:
     # (between two runs of the same answers six verdicts flipped). A different instrument: its reports are not
     # compared with the shared-generator ones.
     root = HERE / "out" / "spec-experiment"
+    out_path = HERE / "out" / "spec-disagree.json"
+    try:
+        prev = json.loads(out_path.read_text())
+    except (OSError, ValueError):
+        prev = {}
     tags = a.tags or sorted(p.name for p in root.glob("*") if (p / "kernels.md").exists())
     rows, tally = [], {"agrees": 0, "disagrees": 0, "other": 0}
     for tag in tags:
@@ -1120,7 +1220,7 @@ def main() -> int:
                 tid = problem_id(name, extracted)
                 entry = pool.get(tid)
                 trnd = random.Random(f"{a.seed}:{task_sha256(task)}") if a.per_task_seed else rnd
-                r = (check_task(task, entry, a.n, trnd) if entry is not None
+                r = (comparison(task, entry, a.n, trnd) if entry is not None
                      else {"status": "problem not in pool"})
                 if r.get("status") == "agrees":
                     # 2026-10-05: the same check on inputs larger than the examples, from the task's own generator
@@ -1130,13 +1230,6 @@ def main() -> int:
                         r["larger"] = larger_inputs(task, entry, f"{a.seed}:{task_sha256(task)}")
                     except Exception as e:                      # noqa: BLE001
                         r["larger"] = {"status": f"not measured ({type(e).__name__})"}
-                if entry is not None:
-                    # Clover's third consistency edge (arXiv 2310.17807): the
-                    # annotation against the problem's own assertions. Needs no
-                    # reference solution, so it reaches the tasks check_task
-                    # gives up on, and it never flagged a clean answer in the
-                    # three arms measured on 2026-09-20.
-                    r.update(check_points(task, entry))
             except ValueError as e:
                 tid = None
                 r = {"status": "problem mapping refused", "reason": str(e)}
@@ -1148,6 +1241,19 @@ def main() -> int:
                 # a verdict to. It is not a valid program today: recorded, never admitted, and the
                 # other answers are still checked (the run used to end here with a traceback).
                 r, sha = {"status": "task no longer prints", "reason": f"{type(e).__name__}: {e}"}, None
+            prior = (prev.get("results") or {}).get(f"{tag}/{name}") or {}
+            if (r.get("status") == "agrees" and sha and prior.get("task_sha256") == sha
+                    and prior.get("reference_input") != r.get("reference_input")):
+                # Replay stored counterexamples when their oracle identity is missing or changes.
+                for sample in (prior, prior.get("larger") or {}):
+                    args = sample.get("args")
+                    if sample.get("status") != "disagrees" or not isinstance(args, list) or len(args) != len(task["params"]):
+                        continue
+                    values = iter(args)
+                    witness = check_task(task, entry, 1, random.Random(0), drawer=lambda *a, **kw: next(values))
+                    if witness["status"] == "disagrees":
+                        r.update(witness)
+                        break
             r.update(task_id=tid, task_sha256=sha, pool=a.pool,
                      seed=a.seed, attempts=a.n)
             key = "agrees" if r["status"] == "agrees" else ("disagrees" if r["status"] == "disagrees" else "other")
@@ -1222,15 +1328,10 @@ def main() -> int:
     # "this answer set was checked and nothing disagreed" from "nobody ever checked this answer set", and
     # score_heldout.py was silently reading the second as the first: every tag absent from the disagreement
     # list scored full marks in its "clean, spec checked" column, checked or not (2026-09-19).
-    out_path = HERE / "out" / "spec-disagree.json"
-    try:
-        prev = json.loads(out_path.read_text())
-    except (OSError, ValueError):
-        prev = {}
     checked_tags = sorted(set(prev.get("tags", [])) | ({tag for tag, _n, _r in rows} & set(tags)))
     results = {f"{tag}/{name}": result for tag, name, result in rows}
     results = keep_witnesses(prev.get("results") or {}, results)     # an earlier counterexample on the same task stands
-    kept = [k for k, r in results.items() if r.get("kept_from_an_earlier_check")]
+    kept = [k for k, r in results.items() if r.get("kept_from_an_earlier_check") and r["status"] == "disagrees"]
     disagree = sorted(set(disagree) | set(kept))
     texts.update({k: v for k, v in (prev.get("programs") or {}).items() if k in kept and k not in texts})
     keep = [x for x in prev.get("disagree", []) if x not in results]
