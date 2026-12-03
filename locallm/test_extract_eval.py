@@ -45,18 +45,30 @@ def test_the_arms_read_one_question_through_a_stand_in_server():
 
     def post(url, body):
         seen.append(body)
-        if "response_format" in body:
-            return {"choices": [{"message": {"content": '{"answer": "4417"}'}}]}
-        return {"choices": [{"message": {"content": "S1: The door code is 4417"}}]}
+        if "grammar" in body:
+            reply = "S1: The door code is 4417"
+        else:
+            schema = body["response_format"]["json_schema"]
+            if schema.get("name") == ev.ex.HELD_SCHEMA_NAME:
+                reply = '{"sentence": "S1", "words": "The door code is 4417"}'
+            else:
+                assert schema["schema"] == ev.SCHEMA
+                reply = '{"answer": "4417"}'
+        return {"choices": [{"message": {"content": reply}}]}
+
     values = ev.answers("h:1", row, post)
     assert values == {"schema": "4417", "located": "4417", "span": "The door code is 4417", "twice": "The door code is 4417",
                       "value": "4417", "both": "4417"}
-    assert seen[0]["response_format"]["json_schema"]["schema"] == ev.SCHEMA
-    first, second = seen[1]["messages"][-1]["content"], seen[2]["messages"][-1]["content"]
+    schema, span, reverse, value, held = seen
+    sentences = ev.cite_docs.sentences(row["context"])
+    assert schema["response_format"]["json_schema"]["schema"] == ev.SCHEMA
+    assert span["grammar"] == reverse["grammar"] == ev.ex.grammar(sentences)
+    assert span["messages"][0] == reverse["messages"][0] == {"role": "system", "content": ev.SPAN_SYSTEM}
+    first, second = span["messages"][-1]["content"], reverse["messages"][-1]["content"]
     assert first.startswith("S1: The door code is 4417.\nS2: Ask Dana.") and second.startswith("S2: Ask Dana.\nS1: The door code is 4417.")
-    # the command's own two readings are the measured arms' prompts, word for word
-    assert seen[3]["messages"] == seen[0]["messages"] and seen[3]["response_format"] == seen[0]["response_format"]
-    assert seen[4]["messages"] == seen[1]["messages"] and seen[4]["grammar"] == seen[1]["grammar"]
+    assert value["messages"] == schema["messages"] and value["response_format"] == schema["response_format"]
+    assert held["messages"] == [{"role": "system", "content": ev.ex.HELD_SYSTEM}, span["messages"][-1]]
+    assert held["response_format"] == ev.ex.held_schema(sentences, "text") and "grammar" not in held
     assert ev.SCHEMA_SYSTEM == ev.ex.VALUE_SYSTEM and ev.SPAN_SYSTEM == ev.ex.SYSTEM and ev.SCHEMA == ev.ex.VALUE_SCHEMA
 
 
